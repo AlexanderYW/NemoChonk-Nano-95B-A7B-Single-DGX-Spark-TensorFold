@@ -1,0 +1,864 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_dflash2.cu b/zig/kernels/cuda/nemochonk/nc_dflash2.cu
+index 9307218e..7ce6e21a 100644
+--- a/zig/kernels/cuda/nemochonk/nc_dflash2.cu
++++ b/zig/kernels/cuda/nemochonk/nc_dflash2.cu
+@@ -577,3 +577,181 @@ extern "C" __global__ void __launch_bounds__(1024) nc_df2_walk(
+     __syncthreads();
+   }
+ }
++
++// =================================================================================================
++// Draft-side only quantized dense projections (Q4-g32 and Q8-g32) for memory-bandwidth-bound GPUs
++// like DGX Spark (GB10, 273 GB/s). Target verification remains 100% bit-exact LBF11 BF16 + MXFP4.
++// =================================================================================================
++
++struct Df2QGemvArgs {
++  uint32_t K;
++  uint32_t N;
++  uint32_t rows;
++  uint32_t x_stride;
++  uint32_t y_stride;
++  uint32_t _pad;
++};
++
++// One block (256 threads) packs 8 groups of 32 BF16 weights into Q4 (biased 0..14, nibble-packed).
++extern "C" __global__ void nc_df2_q4_pack(
++    const __nv_bfloat16* __restrict__ src,
++    uint32_t* __restrict__ dst_q,
++    __half* __restrict__ dst_sc,
++    uint32_t num_groups) {
++  const uint32_t tid = threadIdx.x;
++  const uint32_t g = blockIdx.x * 8u + (tid >> 5);
++  const uint32_t lane = tid & 31u;
++  if (g >= num_groups) return;
++  const float w = __bfloat162float(src[static_cast<size_t>(g) * 32u + lane]);
++  float m = fabsf(w);
++  #pragma unroll
++  for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
++  const float sc = (m > 0.0f) ? (m / 7.0f) : 0.0f;
++  const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
++  if (lane == 0u) dst_sc[g] = __float2half(sc);
++  int q = (sc > 0.0f) ? __float2int_rn(w * inv) : 0;
++  q = max(-7, min(7, q)) + 8;
++  const uint32_t nibble = static_cast<uint32_t>(q) & 0xfu;
++  // Pack 8 consecutive lanes into one uint32_t (4 uint32_t words per group of 32).
++  const uint32_t sub = lane & 7u;
++  uint32_t word = nibble << (sub * 4u);
++  #pragma unroll
++  for (int off = 4; off > 0; off >>= 1) word |= __shfl_xor_sync(0xffffffffu, word, off);
++  if (sub == 0u) {
++    dst_q[static_cast<size_t>(g) * 4u + (lane >> 3)] = word;
++  }
++}
++
++// One block (128 threads = 4 warps) computes 4 output rows n, looping over x rows in tiles of <= 8.
++// Uses coalesced 32-bit warp loads (32 lanes * 4B = 128B = 1 exact cache line) and low register pressure.
++extern "C" __global__ void nc_df2_q4_gemv(
++    const __nv_bfloat16* __restrict__ X,
++    const uint32_t* __restrict__ Wq,
++    const __half* __restrict__ Wsc,
++    __nv_bfloat16* __restrict__ Y,
++    Df2QGemvArgs a) {
++  const uint32_t warp = threadIdx.x >> 5;
++  const uint32_t lane = threadIdx.x & 31u;
++  const uint32_t n = blockIdx.x * 4u + warp;
++  if (n >= a.N) return;
++  const uint32_t G = a.K >> 5;             // K / 32 groups per row
++  const uint32_t words_per_row = a.K >> 3; // K / 8 uint32 words per row
++  const uint32_t* w_row = Wq + static_cast<size_t>(n) * words_per_row;
++  const __half* s_row = Wsc + static_cast<size_t>(n) * G;
++
++  for (uint32_t r0 = 0; r0 < a.rows; r0 += 8u) {
++    const uint32_t rb = min(8u, a.rows - r0);
++    float acc[8];
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
++
++    for (uint32_t widx = lane; widx < words_per_row; widx += 32u) {
++      const uint32_t pack = w_row[widx];
++      const uint32_t g = widx >> 2;
++      const float sc = __half2float(s_row[g]);
++      float wv[8];
++      #pragma unroll
++      for (int j = 0; j < 8; ++j) {
++        const int q = static_cast<int>((pack >> (j * 4)) & 0xfu) - 8;
++        wv[j] = static_cast<float>(q) * sc;
++      }
++      const uint32_t k0 = widx * 8u;
++      #pragma unroll
++      for (uint32_t i = 0; i < 8u; ++i) {
++        if (i < rb) {
++          const __nv_bfloat16* xr = X + static_cast<size_t>(r0 + i) * a.x_stride + k0;
++          const uint4 xv = *reinterpret_cast<const uint4*>(xr);
++          const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
++          const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
++          const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
++          const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
++          acc[i] += f0.x * wv[0] + f0.y * wv[1] + f1.x * wv[2] + f1.y * wv[3]
++                  + f2.x * wv[4] + f2.y * wv[5] + f3.x * wv[6] + f3.y * wv[7];
++        }
++      }
++    }
++    #pragma unroll
++    for (uint32_t i = 0; i < 8u; ++i) {
++      if (i < rb) {
++        const float sum = nc_warp_sum(acc[i]);
++        if (lane == 0u) Y[static_cast<size_t>(r0 + i) * a.y_stride + n] = __float2bfloat16(sum);
++      }
++    }
++  }
++}
++
++// One block (256 threads) packs 8 groups of 32 BF16 weights into symmetric Q8 (-127..127).
++extern "C" __global__ void nc_df2_q8_pack(
++    const __nv_bfloat16* __restrict__ src,
++    int8_t* __restrict__ dst_q,
++    __half* __restrict__ dst_sc,
++    uint32_t num_groups) {
++  const uint32_t tid = threadIdx.x;
++  const uint32_t g = blockIdx.x * 8u + (tid >> 5);
++  const uint32_t lane = tid & 31u;
++  if (g >= num_groups) return;
++  const float w = __bfloat162float(src[static_cast<size_t>(g) * 32u + lane]);
++  float m = fabsf(w);
++  #pragma unroll
++  for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
++  const float sc = (m > 0.0f) ? (m / 127.0f) : 0.0f;
++  const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
++  if (lane == 0u) dst_sc[g] = __float2half(sc);
++  int q = (sc > 0.0f) ? __float2int_rn(w * inv) : 0;
++  q = max(-127, min(127, q));
++  dst_q[static_cast<size_t>(g) * 32u + lane] = static_cast<int8_t>(q);
++}
++
++// One block (128 threads = 4 warps) computes 4 output rows n, looping over x rows in tiles of <= 8.
++extern "C" __global__ void nc_df2_q8_gemv(
++    const __nv_bfloat16* __restrict__ X,
++    const int8_t* __restrict__ Wq,
++    const __half* __restrict__ Wsc,
++    __nv_bfloat16* __restrict__ Y,
++    Df2QGemvArgs a) {
++  const uint32_t warp = threadIdx.x >> 5;
++  const uint32_t lane = threadIdx.x & 31u;
++  const uint32_t n = blockIdx.x * 4u + warp;
++  if (n >= a.N) return;
++  const uint32_t G = a.K >> 5;
++  const uint32_t vwords = a.K >> 3; // K / 8 groups of 8 int8 weights (uint2)
++  const uint2* w_row = reinterpret_cast<const uint2*>(Wq) + static_cast<size_t>(n) * vwords;
++  const __half* s_row = Wsc + static_cast<size_t>(n) * G;
++
++  for (uint32_t r0 = 0; r0 < a.rows; r0 += 8u) {
++    const uint32_t rb = min(8u, a.rows - r0);
++    float acc[8];
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
++
++    for (uint32_t widx = lane; widx < vwords; widx += 32u) {
++      const uint2 pack = w_row[widx];
++      const int8_t* wb = reinterpret_cast<const int8_t*>(&pack);
++      const float sc = __half2float(s_row[widx >> 2]);
++      float wv[8];
++      #pragma unroll
++      for (int j = 0; j < 8; ++j) wv[j] = static_cast<float>(wb[j]) * sc;
++      const uint32_t k0 = widx * 8u;
++      #pragma unroll
++      for (uint32_t i = 0; i < 8u; ++i) {
++        if (i < rb) {
++          const __nv_bfloat16* xr = X + static_cast<size_t>(r0 + i) * a.x_stride + k0;
++          const uint4 xv = *reinterpret_cast<const uint4*>(xr);
++          const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
++          const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
++          const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
++          const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
++          acc[i] += f0.x * wv[0] + f0.y * wv[1] + f1.x * wv[2] + f1.y * wv[3]
++                  + f2.x * wv[4] + f2.y * wv[5] + f3.x * wv[6] + f3.y * wv[7];
++        }
++      }
++    }
++    #pragma unroll
++    for (uint32_t i = 0; i < 8u; ++i) {
++      if (i < rb) {
++        const float sum = nc_warp_sum(acc[i]);
++        if (lane == 0u) Y[static_cast<size_t>(r0 + i) * a.y_stride + n] = __float2bfloat16(sum);
++      }
++    }
++  }
++}
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
+index 916dfe88..5e84189e 100644
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
+@@ -275,13 +275,9 @@ __device__ __forceinline__ void nc_lbf11_gd_impl(
+   const uint32_t G = a.K >> 8;
+   const uint64_t b0_base = static_cast<uint64_t>(n0) * G;
+   const uint64_t b1_base = static_cast<uint64_t>(h1 ? (n0 + 1u) : n0) * G;
++  const uint4* xp_base = reinterpret_cast<const uint4*>(X);
++  const uint64_t k_u4 = static_cast<uint64_t>(a.K) >> 3;
+   for (uint32_t r0 = 0; r0 < a.rows; r0 += RB) {
+-    const uint4* xp[RB];
+-#pragma unroll
+-    for (int r = 0; r < RB; ++r) {
+-      const uint32_t rr = (r0 + static_cast<uint32_t>(r) < a.rows) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
+-      xp[r] = reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(rr) * a.K);
+-    }
+     float a0[RB], a1[RB];
+ #pragma unroll
+     for (int r = 0; r < RB; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
+@@ -289,9 +285,11 @@ __device__ __forceinline__ void nc_lbf11_gd_impl(
+       float w0[8], w1[8];
+       nc_lbf11_decode8(sm, bp, eo, esc, b0_base + g, lane, lane_mask, e_base, w0);
+       if (h1) nc_lbf11_decode8(sm, bp, eo, esc, b1_base + g, lane, lane_mask, e_base, w1);
++      const uint32_t col = g * 32u + lane;
+ #pragma unroll
+       for (int r = 0; r < RB; ++r) {
+-        const uint4 xv = __ldg(xp[r] + g * 32u + lane);
++        const uint32_t rr = (r0 + static_cast<uint32_t>(r) < a.rows) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
++        const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * k_u4 + col);
+         const float4 x0 = nc_bf16x4(make_uint2(xv.x, xv.y));
+         const float4 x1 = nc_bf16x4(make_uint2(xv.z, xv.w));
+         a0[r] = nc_lbf11_dot8_f(x0, x1, w0, a0[r]);
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+index b38927f6..08472a24 100644
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+@@ -501,13 +501,12 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+   for (uint32_t r0 = 0u; r0 < a.rows; r0 += static_cast<uint32_t>(RB)) {
+     const uint32_t rem = a.rows - r0;
+     const uint32_t rn = (rem < static_cast<uint32_t>(RB)) ? rem : static_cast<uint32_t>(RB);
+-    const uint4* xp[RB];
++    const uint64_t x_stride_u4 = static_cast<uint64_t>(a.x_stride) >> 3;
++    const uint4* xp_base = reinterpret_cast<const uint4*>(X);
+     float bv[RB];
+     uint32_t bi[RB];
+ #pragma unroll
+     for (int r = 0; r < RB; ++r) {
+-      const uint32_t rr = (static_cast<uint32_t>(r) < rn) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
+-      xp[r] = reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(rr) * a.x_stride);
+       bv[r] = -INFINITY;
+       bi[r] = 0xFFFFFFFFu;
+     }
+@@ -520,9 +519,11 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+       for (uint32_t g = 0u; g < G; ++g) {
+         float w[8];
+         nc_lbf11_sk_dec8_f(sm, bp, esc_off, esc, b_base + g, lane, lane_mask, e_base, w);
++        const uint32_t col = g * 32u + lane;
+ #pragma unroll
+         for (int r = 0; r < RB; ++r) {
+-          const uint4 xv = __ldg(xp[r] + g * 32u + lane);
++          const uint32_t rr = (static_cast<uint32_t>(r) < rn) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
++          const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * x_stride_u4 + col);
+           acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
+         }
+       }
+diff --git a/zig/src/families/nemochonk/cuda/dflash2.zig b/zig/src/families/nemochonk/cuda/dflash2.zig
+index d2ef894a..bf905570 100644
+--- a/zig/src/families/nemochonk/cuda/dflash2.zig
++++ b/zig/src/families/nemochonk/cuda/dflash2.zig
+@@ -11,11 +11,13 @@ const st = @import("dflash2_state.zig");
+ const backend_taps = @import("backend_taps.zig");
+ const snapshot_mod = @import("snapshot.zig");
+ 
++pub const QuantMode = dw.QuantMode;
++
+ const dr = lanes.drafter;
+ const Stream = lanes.Stream;
+ const Ref = kernels.Ref;
+ 
+-// Measured exact LBF11 + native MXFP4 target verify costs (ms) for rows = 1..16 on Blackwell SM12.1.
++// Measured exact LBF11 + native MXFP4 target verify costs (ms) for rows = 1..16 on discrete Blackwell SM12.1.
+ const verify_window_costs = [_]lanes.config.Cost{
+     .{ .width = 1, .ms = 26.56 },
+     .{ .width = 2, .ms = 30.13 },
+@@ -28,6 +30,19 @@ const verify_window_costs = [_]lanes.config.Cost{
+     .{ .width = 16, .ms = 64.92 },
+ };
+ 
++// Measured exact LBF11 + native MXFP4 target verify costs (ms) on DGX Spark GB10 (273 GB/s unified memory).
++const gb10_verify_window_costs = [_]lanes.config.Cost{
++    .{ .width = 1, .ms = 34.50 },
++    .{ .width = 2, .ms = 37.50 },
++    .{ .width = 3, .ms = 40.30 },
++    .{ .width = 4, .ms = 43.20 },
++    .{ .width = 5, .ms = 46.50 },
++    .{ .width = 6, .ms = 49.80 },
++    .{ .width = 8, .ms = 56.00 },
++    .{ .width = 12, .ms = 72.00 },
++    .{ .width = 16, .ms = 86.00 },
++};
++
+ const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.16 };
+ 
+ fn nowMs() f64 {
+@@ -39,8 +54,11 @@ fn nowMs() f64 {
+ pub const Options = struct {
+     /// Use exact BF16 UTF-8 shortlist (`target.head.draft_lm_head` + LUT) inside drafter only (zero lossy quant).
+     use_shortlist: bool = true,
+-    shortlist_vocab: u32 = 65536,
++    shortlist_vocab: u32 = 32768,
++    draft_head_q: ?dw.Df2Weight = null,
+     tree_mode: bool = true,
++    quant: dw.QuantMode = .lbf11,
++    gb10_costs: bool = true,
+ };
+ 
+ pub const Drafter = struct {
+@@ -56,8 +74,11 @@ pub const Drafter = struct {
+     lanes: std.AutoHashMapUnmanaged(*Stream, *st.Lane) = .empty,
+     free_lanes: [2]?*st.Lane = .{ null, null },
+     use_shortlist: bool = true,
+-    shortlist_vocab: u32 = 65536,
++    shortlist_vocab: u32 = 32768,
++    draft_head_q: ?dw.Df2Weight = null,
+     tree_mode: bool = true,
++    quant: dw.QuantMode = .lbf11,
++    gb10_costs: bool = true,
+     step_ms: f64 = 0.40,
+     block_ms: f64 = 0,
+ 
+@@ -71,7 +92,7 @@ pub const Drafter = struct {
+         const self = try gpa.create(Drafter);
+         errdefer gpa.destroy(self);
+ 
+-        var loaded = try dw.load(gpa, io, d, stream, k, &target.c, dir);
++        var loaded = try dw.load(gpa, io, d, stream, k, &target.c, dir, opts.quant);
+         errdefer loaded.deinit();
+         const funcs = k.df2;
+         const use_short = opts.use_shortlist and target.head.draft_lm_head != null;
+@@ -80,6 +101,35 @@ pub const Drafter = struct {
+         var scratch = try st.Scratch.init(d, &loaded.config, head_vocab);
+         errdefer scratch.deinit();
+ 
++        var draft_head_q: ?dw.Df2Weight = null;
++        if (use_short and opts.quant != .lbf11 and target.c.hidden % 256 == 0) {
++            const h = target.c.hidden;
++            const dh = target.head.draft_lm_head.?.sliceRows(0, short_v);
++            const bf16_bytes = @as(usize, short_v) * @as(usize, h) * 2;
++            var tmp_bf16 = try cuda.DeviceBuffer.alloc(d, bf16_bytes);
++            defer tmp_bf16.free();
++            switch (dh) {
++                .lbf11 => |lw| try k.lbf11UnpackBf16(stream, lw, Ref.fromBuf(tmp_bf16)),
++                .bf16 => |bw| try d.check(d.api.cuMemcpyDtoDAsync_v2(tmp_bf16.ptr, bw.w.ptr, bf16_bytes, stream.handle), "cuMemcpyDtoDAsync"),
++            }
++            const num_groups: u32 = short_v * (h >> 5);
++            const sc_bytes: usize = @as(usize, num_groups) * 2;
++            if (opts.quant == .q4) {
++                const q_bytes: usize = @as(usize, short_v) * (h >> 3) * 4;
++                const dq = try loaded.owned.allocSlice(q_bytes);
++                const dsc = try loaded.owned.allocSlice(sc_bytes);
++                try dk.q4Pack(&funcs, stream, Ref.fromBuf(tmp_bf16), .{ .ptr = dq.ptr }, .{ .ptr = dsc.ptr }, num_groups);
++                draft_head_q = .{ .q4 = .{ .q = .{ .ptr = dq.ptr }, .sc = .{ .ptr = dsc.ptr }, .N = short_v, .K = h } };
++            } else {
++                const q_bytes: usize = @as(usize, short_v) * h;
++                const dq = try loaded.owned.allocSlice(q_bytes);
++                const dsc = try loaded.owned.allocSlice(sc_bytes);
++                try dk.q8Pack(&funcs, stream, Ref.fromBuf(tmp_bf16), .{ .ptr = dq.ptr }, .{ .ptr = dsc.ptr }, num_groups);
++                draft_head_q = .{ .q8 = .{ .q = .{ .ptr = dq.ptr }, .sc = .{ .ptr = dsc.ptr }, .N = short_v, .K = h } };
++            }
++            try stream.synchronize();
++        }
++
+         self.* = .{
+             .gpa = gpa,
+             .d = d,
+@@ -92,13 +142,16 @@ pub const Drafter = struct {
+             .scratch = scratch,
+             .use_shortlist = use_short,
+             .shortlist_vocab = short_v,
++            .draft_head_q = draft_head_q,
+             .tree_mode = opts.tree_mode,
++            .quant = opts.quant,
++            .gb10_costs = opts.gb10_costs,
+         };
+         try self.warm();
+-        std.log.info("nemochonk_cuda DFlash2: loaded {s} (layers={d}, block={d}, top_k={d}, tree={}, shortlist={}/{d}, block_ms={d:.2}, vram={d:.2} GiB)", .{
++        std.log.info("nemochonk_cuda DFlash2: loaded {s} (layers={d}, block={d}, top_k={d}, tree={}, quant={s}, qhead={}, gb10_costs={}, shortlist={}/{d}, block_ms={d:.2}, vram={d:.2} GiB)", .{
+             dir,                                                                     self.loaded.config.layers, self.loaded.config.block, self.loaded.config.top,
+-            self.tree_mode,                                                          self.use_shortlist,        head_vocab,               self.block_ms,
+-            @as(f64, @floatFromInt(self.fixedBytes())) / (1024.0 * 1024.0 * 1024.0),
++            self.tree_mode,                                                          @tagName(self.quant),      self.draft_head_q != null, self.gb10_costs,
++            self.use_shortlist,                                                      head_vocab,                self.block_ms,            @as(f64, @floatFromInt(self.fixedBytes())) / (1024.0 * 1024.0 * 1024.0),
+         });
+         return self;
+     }
+@@ -155,17 +208,18 @@ pub const Drafter = struct {
+         const depth = self.loaded.config.block - 1;
+         return .{
+             .fixed_block = true,
++            .limit_shared_drafts = true,
+             .depth = depth,
+             .step_ms = self.step_ms,
+             .prior = draft_prior[0..@min(depth, draft_prior.len)],
+-            .plain_guard = false,
++            .plain_guard = true,
+             .tree_nodes = if (self.tree_mode) depth else 0,
+             .chances = true,
+             .slack = depth,
+-            .copy_first = false,
++            .copy_first = true,
+             .stream_bytes = @intCast(st.Lane.streamBytes(&self.loaded.config)),
+-            .window_costs = &verify_window_costs,
+-            .lane_costs = &verify_window_costs,
++            .window_costs = if (self.gb10_costs) &gb10_verify_window_costs else &verify_window_costs,
++            .lane_costs = if (self.gb10_costs) &gb10_verify_window_costs else &verify_window_costs,
+             .prefill_warm_last_row = true,
+         };
+     }
+@@ -331,6 +385,7 @@ pub const Drafter = struct {
+             .scratch = &self.scratch,
+             .use_shortlist = self.use_shortlist,
+             .shortlist_vocab = self.shortlist_vocab,
++            .draft_head_q = self.draft_head_q,
+             .tree_mode = self.tree_mode,
+             .root_branch = if (multi) 1 else 8,
+             .deep_branch = if (multi) 1 else 4,
+diff --git a/zig/src/families/nemochonk/cuda/dflash2_forward.zig b/zig/src/families/nemochonk/cuda/dflash2_forward.zig
+index 6d3473c8..f7b116b3 100644
+--- a/zig/src/families/nemochonk/cuda/dflash2_forward.zig
++++ b/zig/src/families/nemochonk/cuda/dflash2_forward.zig
+@@ -20,6 +20,7 @@ pub const RunCtx = struct {
+     scratch: *const st.Scratch,
+     use_shortlist: bool,
+     shortlist_vocab: u32 = 65536,
++    draft_head_q: ?dw.Df2Weight = null,
+     tree_mode: bool = true,
+     max_tree_nodes: u32 = 15,
+     root_branch: u32 = 8,
+@@ -27,13 +28,33 @@ pub const RunCtx = struct {
+     min_prob: f32 = 0.01,
+ };
+ 
++fn df2Mat(ctx: RunCtx, s: Stream, x: Ref, w: dw.Df2Weight, y: Ref, tmp: ?Ref, da: kernels.DenseArgs) !void {
++    switch (w) {
++        .dense => |dw_l| try ctx.k.denseMat(s, x, dw_l, y, tmp, false, da),
++        .q4 => |qw| try dk.q4Gemv(ctx.funcs, s, x, qw, y, .{
++            .K = da.K,
++            .N = da.N,
++            .rows = da.rows,
++            .x_stride = da.x_stride,
++            .y_stride = da.y_stride,
++        }),
++        .q8 => |qw| try dk.q8Gemv(ctx.funcs, s, x, qw, y, .{
++            .K = da.K,
++            .N = da.N,
++            .rows = da.rows,
++            .x_stride = da.x_stride,
++            .y_stride = da.y_stride,
++        }),
++    }
++}
++
+ pub fn absorbRows(ctx: RunCtx, s: Stream, l: *const st.Lane, taps: Ref, start: u64, rows: u32) !void {
+     const c = ctx.config;
+     const w = ctx.weights;
+     const sc = ctx.scratch;
+     const f = ctx.funcs;
+     const kvw = c.kvWidth();
+-    try ctx.k.denseMat(s, taps, w.fc, sc.ref("fcx"), sc.ref("lbf11_tmp"), false, .{
++    try df2Mat(ctx, s, taps, w.fc, sc.ref("fcx"), sc.ref("lbf11_tmp"), .{
+         .K = c.tapWidth(),
+         .N = c.hidden,
+         .rows = rows,
+@@ -50,7 +71,7 @@ pub fn absorbRows(ctx: RunCtx, s: Stream, l: *const st.Lane, taps: Ref, start: u
+     for (0..c.layers) |i| {
+         const L = &w.layers[i];
+         const kv_dst = sc.ref("kv").at(i * kv_layer_bytes);
+-        try ctx.k.denseMat(s, sc.ref("hctx"), L.kv_fused, kv_dst, sc.ref("lbf11_tmp"), false, .{
++        try df2Mat(ctx, s, sc.ref("hctx"), L.kv_fused, kv_dst, sc.ref("lbf11_tmp"), .{
+             .K = c.hidden,
+             .N = 2 * kvw,
+             .rows = rows,
+@@ -105,7 +126,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+ 
+     for (0..c.layers) |i| {
+         const L = &w.layers[i];
+-        try ctx.k.denseMat(s, sc.ref("x"), L.attn_conv.proj, sc.ref("dyn"), null, false, .{
++        try df2Mat(ctx, s, sc.ref("x"), L.attn_conv.proj, sc.ref("dyn"), null, .{
+             .K = h,
+             .N = c.dyn(),
+             .rows = n,
+@@ -120,7 +141,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+             .side = 0,
+             .taps = c.conv,
+         });
+-        try ctx.k.denseMat(s, sc.ref("xc"), L.qkv_fused, sc.ref("qkv"), null, false, .{
++        try df2Mat(ctx, s, sc.ref("xc"), L.qkv_fused, sc.ref("qkv"), null, .{
+             .K = h,
+             .N = stride,
+             .rows = n,
+@@ -162,7 +183,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+         };
+         try dk.attend(f, s, sc.ref("q"), l.k[i], l.v[i], sc.ref("pm"), sc.ref("pl"), sc.ref("po"), va);
+         try dk.attendMerge(f, s, sc.ref("pm"), sc.ref("pl"), sc.ref("po"), sc.ref("attn"), va);
+-        try ctx.k.denseMat(s, sc.ref("attn"), L.o_proj, sc.ref("y"), null, false, .{
++        try df2Mat(ctx, s, sc.ref("attn"), L.o_proj, sc.ref("y"), null, .{
+             .K = qw,
+             .N = h,
+             .rows = n,
+@@ -178,7 +199,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+             .taps = c.conv,
+             .eps = c.eps,
+         });
+-        try ctx.k.denseMat(s, sc.ref("x"), L.mlp_conv.proj, sc.ref("dyn"), null, false, .{
++        try df2Mat(ctx, s, sc.ref("x"), L.mlp_conv.proj, sc.ref("dyn"), null, .{
+             .K = h,
+             .N = c.dyn(),
+             .rows = n,
+@@ -193,7 +214,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+             .side = 0,
+             .taps = c.conv,
+         });
+-        try ctx.k.denseMat(s, sc.ref("xc"), L.gate_up_fused, sc.ref("gu"), null, false, .{
++        try df2Mat(ctx, s, sc.ref("xc"), L.gate_up_fused, sc.ref("gu"), null, .{
+             .K = h,
+             .N = 2 * c.ffn,
+             .rows = n,
+@@ -201,7 +222,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+             .y_stride = 2 * c.ffn,
+         });
+         try dk.silu(f, s, sc.ref("gu"), sc.ref("act"), n, c.ffn);
+-        try ctx.k.denseMat(s, sc.ref("act"), L.down_proj, sc.ref("y"), null, false, .{
++        try df2Mat(ctx, s, sc.ref("act"), L.down_proj, sc.ref("y"), null, .{
+             .K = c.ffn,
+             .N = h,
+             .rows = n,
+@@ -228,14 +249,24 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+     const lut_ref: Ref = if (has_lut) ctx.target.head.draft_lut.? else sc.ref("ids");
+ 
+     if (use_short) {
+-        const dh = ctx.target.head.draft_lm_head.?.sliceRows(0, head_v);
+-        try ctx.k.denseMat(s, x_draft, dh, sc.ref("logits"), null, false, .{
+-            .K = h,
+-            .N = head_v,
+-            .rows = slots,
+-            .x_stride = h,
+-            .y_stride = head_v,
+-        });
++        if (ctx.draft_head_q) |dhq| {
++            try df2Mat(ctx, s, x_draft, dhq, sc.ref("logits"), null, .{
++                .K = h,
++                .N = head_v,
++                .rows = slots,
++                .x_stride = h,
++                .y_stride = head_v,
++            });
++        } else {
++            const dh = ctx.target.head.draft_lm_head.?.sliceRows(0, head_v);
++            try ctx.k.denseMat(s, x_draft, dh, sc.ref("logits"), null, false, .{
++                .K = h,
++                .N = head_v,
++                .rows = slots,
++                .x_stride = h,
++                .y_stride = head_v,
++            });
++        }
+     } else {
+         const lo_n = ctx.target.head.lm_head_lo.rows();
+         const hi_n = ctx.target.head.lm_head_hi.rows();
+@@ -254,7 +285,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+             .y_stride = head_v,
+         });
+     }
+-    try ctx.k.denseMat(s, x_draft, w.hproj, sc.ref("hid"), null, false, .{
++    try df2Mat(ctx, s, x_draft, w.hproj, sc.ref("hid"), null, .{
+         .K = h,
+         .N = c.rank,
+         .rows = slots,
+diff --git a/zig/src/families/nemochonk/cuda/dflash2_kernels.zig b/zig/src/families/nemochonk/cuda/dflash2_kernels.zig
+index c32fedd8..afb1ee5c 100644
+--- a/zig/src/families/nemochonk/cuda/dflash2_kernels.zig
++++ b/zig/src/families/nemochonk/cuda/dflash2_kernels.zig
+@@ -55,6 +55,21 @@ pub const TreeWalkArgs = extern struct {
+     inv_t: f32 = 1.0,
+     min_prob: f32 = 0.01,
+ };
++pub const QGemvArgs = extern struct {
++    K: u32,
++    N: u32,
++    rows: u32,
++    x_stride: u32,
++    y_stride: u32,
++    _pad: u32 = 0,
++};
++pub const QuantMode = enum { lbf11, q8, q4 };
++pub const QWeight = struct {
++    q: Ref,
++    sc: Ref,
++    N: u32,
++    K: u32,
++};
+ 
+ pub const Funcs = struct {
+     tap: Function,
+@@ -71,6 +86,10 @@ pub const Funcs = struct {
+     topk32_join: Function,
+     walk: Function,
+     tree_walk: Function,
++    q4_pack: Function,
++    q4_gemv: Function,
++    q8_pack: Function,
++    q8_gemv: Function,
+ 
+     pub fn load(mod_df2: cuda.Module, mod_route: cuda.Module) !Funcs {
+         return .{
+@@ -88,6 +107,10 @@ pub const Funcs = struct {
+             .topk32_join = try mod_df2.function("nc_df2_topk32_join"),
+             .walk = try mod_df2.function("nc_df2_walk"),
+             .tree_walk = try mod_route.function("nc_df2_tree_walk"),
++            .q4_pack = try mod_df2.function("nc_df2_q4_pack"),
++            .q4_gemv = try mod_df2.function("nc_df2_q4_gemv"),
++            .q8_pack = try mod_df2.function("nc_df2_q8_pack"),
++            .q8_gemv = try mod_df2.function("nc_df2_q8_gemv"),
+         };
+     }
+ };
+@@ -237,6 +260,44 @@ pub fn treeWalk(f: *const Funcs, s: Stream, tval: Ref, tid: Ref, hid: Ref, pred_
+     try launch(f.tree_walk, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, s, &args);
+ }
+ 
++pub fn q4Pack(f: *const Funcs, s: Stream, src: Ref, dst_q: Ref, dst_sc: Ref, num_groups: u32) !void {
++    var args = Args{};
++    args.add(src.ptr);
++    args.add(dst_q.ptr);
++    args.add(dst_sc.ptr);
++    args.add(num_groups);
++    try launch(f.q4_pack, .{ .grid = .{ .x = (num_groups + 7) / 8 }, .block = .{ .x = 256 } }, s, &args);
++}
++
++pub fn q4Gemv(f: *const Funcs, s: Stream, x: Ref, w: QWeight, y: Ref, a: QGemvArgs) !void {
++    var args = Args{};
++    args.add(x.ptr);
++    args.add(w.q.ptr);
++    args.add(w.sc.ptr);
++    args.add(y.ptr);
++    args.add(a);
++    try launch(f.q4_gemv, .{ .grid = .{ .x = (a.N + 3) / 4 }, .block = .{ .x = 128 } }, s, &args);
++}
++
++pub fn q8Pack(f: *const Funcs, s: Stream, src: Ref, dst_q: Ref, dst_sc: Ref, num_groups: u32) !void {
++    var args = Args{};
++    args.add(src.ptr);
++    args.add(dst_q.ptr);
++    args.add(dst_sc.ptr);
++    args.add(num_groups);
++    try launch(f.q8_pack, .{ .grid = .{ .x = (num_groups + 7) / 8 }, .block = .{ .x = 256 } }, s, &args);
++}
++
++pub fn q8Gemv(f: *const Funcs, s: Stream, x: Ref, w: QWeight, y: Ref, a: QGemvArgs) !void {
++    var args = Args{};
++    args.add(x.ptr);
++    args.add(w.q.ptr);
++    args.add(w.sc.ptr);
++    args.add(y.ptr);
++    args.add(a);
++    try launch(f.q8_gemv, .{ .grid = .{ .x = (a.N + 3) / 4 }, .block = .{ .x = 128 } }, s, &args);
++}
++
+ test "NemoChonk CUDA DFlash2 kernel ABI sizes match CUDA structs" {
+     const t = std.testing;
+     try t.expectEqual(@as(usize, 16), @sizeOf(NormArgs));
+diff --git a/zig/src/families/nemochonk/cuda/dflash2_weights.zig b/zig/src/families/nemochonk/cuda/dflash2_weights.zig
+index eed690ed..767596a9 100644
+--- a/zig/src/families/nemochonk/cuda/dflash2_weights.zig
++++ b/zig/src/families/nemochonk/cuda/dflash2_weights.zig
+@@ -8,11 +8,18 @@ const cfg = @import("dflash2_config.zig");
+ const kernels = @import("kernels.zig");
+ const wt = @import("weight_types.zig");
+ const lbf11 = @import("weights_lbf11.zig");
++const dk = @import("dflash2_kernels.zig");
+ 
+ const Driver = cuda.Driver;
+ const Stream = cuda.Stream;
+ const Ref = kernels.Ref;
+ const DenseWeight = kernels.DenseWeight;
++pub const QuantMode = dk.QuantMode;
++pub const Df2Weight = union(enum) {
++    dense: DenseWeight,
++    q8: dk.QWeight,
++    q4: dk.QWeight,
++};
+ 
+ const c_posix = struct {
+     extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
+@@ -31,7 +38,7 @@ const Entry = struct {
+ 
+ pub const ConvWeights = struct {
+     base: Ref,
+-    proj: DenseWeight,
++    proj: Df2Weight,
+ };
+ 
+ pub const LayerWeights = struct {
+@@ -39,20 +46,20 @@ pub const LayerWeights = struct {
+     post_norm: Ref,
+     q_norm: Ref,
+     k_norm: Ref,
+-    qkv_fused: DenseWeight,
+-    kv_fused: DenseWeight,
+-    o_proj: DenseWeight,
+-    gate_up_fused: DenseWeight,
+-    down_proj: DenseWeight,
++    qkv_fused: Df2Weight,
++    kv_fused: Df2Weight,
++    o_proj: Df2Weight,
++    gate_up_fused: Df2Weight,
++    down_proj: Df2Weight,
+     attn_conv: ConvWeights,
+     mlp_conv: ConvWeights,
+ };
+ 
+ pub const Weights = struct {
+-    fc: DenseWeight,
++    fc: Df2Weight,
+     hidden_norm: Ref,
+     norm: Ref,
+-    hproj: DenseWeight,
++    hproj: Df2Weight,
+     pred_cb: Ref,
+     succ_cb: Ref,
+     layers: [cfg.max_layers]LayerWeights,
+@@ -204,6 +211,54 @@ fn packLbf11(
+     return .{ .lbf11 = lw };
+ }
+ 
++fn packMat(
++    d: *const Driver,
++    s: Stream,
++    k: *const kernels.Kernels,
++    owned: *wt.Owned,
++    ps: *lbf11.PackStage,
++    fds: []const c_int,
++    items: []const Entry,
++    N: u32,
++    K: u32,
++    d_stage: cuda.DeviceBuffer,
++    h_stage: []u8,
++    quant: QuantMode,
++) !Df2Weight {
++    if (quant == .lbf11 or K % 256 != 0) {
++        return .{ .dense = try packLbf11(d, s, owned, ps, fds, items, N, K, d_stage, h_stage) };
++    }
++    var dst_off: usize = 0;
++    for (items) |e| {
++        var done: usize = 0;
++        while (done < e.bytes) {
++            const chunk = @min(h_stage.len, e.bytes - done);
++            try preadAll(fds[e.shard], e.offset + done, h_stage[0..chunk]);
++            try d.check(d.api.cuMemcpyHtoDAsync_v2(d_stage.ptr + dst_off + done, h_stage.ptr, chunk, s.handle), "cuMemcpyHtoDAsync");
++            try s.synchronize();
++            done += chunk;
++        }
++        dst_off += e.bytes;
++    }
++    const num_groups: u32 = N * (K >> 5);
++    const sc_bytes: usize = @as(usize, num_groups) * 2;
++    if (quant == .q4) {
++        const q_bytes: usize = @as(usize, N) * (K >> 3) * 4;
++        const dq = try owned.allocSlice(q_bytes);
++        const dsc = try owned.allocSlice(sc_bytes);
++        try dk.q4Pack(&k.df2, s, Ref.fromBuf(d_stage), .{ .ptr = dq.ptr }, .{ .ptr = dsc.ptr }, num_groups);
++        try s.synchronize();
++        return .{ .q4 = .{ .q = .{ .ptr = dq.ptr }, .sc = .{ .ptr = dsc.ptr }, .N = N, .K = K } };
++    } else {
++        const q_bytes: usize = @as(usize, N) * K;
++        const dq = try owned.allocSlice(q_bytes);
++        const dsc = try owned.allocSlice(sc_bytes);
++        try dk.q8Pack(&k.df2, s, Ref.fromBuf(d_stage), .{ .ptr = dq.ptr }, .{ .ptr = dsc.ptr }, num_groups);
++        try s.synchronize();
++        return .{ .q8 = .{ .q = .{ .ptr = dq.ptr }, .sc = .{ .ptr = dsc.ptr }, .N = N, .K = K } };
++    }
++}
++
+ pub fn load(
+     gpa: std.mem.Allocator,
+     io: std.Io,
+@@ -212,6 +267,7 @@ pub fn load(
+     k: *const kernels.Kernels,
+     target_cfg: *const nc_cfg.Config,
+     dir: []const u8,
++    quant: QuantMode,
+ ) !Loaded {
+     const c = try cfg.loadFromDir(gpa, io, dir, target_cfg);
+     var arena = std.heap.ArenaAllocator.init(gpa);
+@@ -240,10 +296,10 @@ pub fn load(
+     defer gpa.free(h_stage);
+ 
+     const mp = &sh.map;
+-    out.weights.fc = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try find(mp, "fc.weight", &.{ h, c.tapWidth() })}, h, c.tapWidth(), d_stage, h_stage);
++    out.weights.fc = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{try find(mp, "fc.weight", &.{ h, c.tapWidth() })}, h, c.tapWidth(), d_stage, h_stage, quant);
+     out.weights.hidden_norm = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "hidden_norm.weight", &.{h}), h_stage);
+     out.weights.norm = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "norm.weight", &.{h}), h_stage);
+-    out.weights.hproj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try find(mp, "candidate_selector.hidden_projection.weight", &.{ c.rank, h })}, c.rank, h, d_stage, h_stage);
++    out.weights.hproj = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{try find(mp, "candidate_selector.hidden_projection.weight", &.{ c.rank, h })}, c.rank, h, d_stage, h_stage, quant);
+     out.weights.pred_cb = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "candidate_selector.predecessor_codebook", &.{ c.vocab, c.rank }), h_stage);
+     out.weights.succ_cb = try uploadRaw(d, s, &out.owned, sh.fds, try find(mp, "candidate_selector.successor_codebook", &.{ c.vocab, c.rank }), h_stage);
+ 
+@@ -258,18 +314,18 @@ pub fn load(
+             .post_norm = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "post_attention_layernorm.weight", &.{h}), h_stage),
+             .q_norm = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "self_attn.q_norm.weight", &.{cfg.head_dim}), h_stage),
+             .k_norm = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "self_attn.k_norm.weight", &.{cfg.head_dim}), h_stage),
+-            .qkv_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ q, kt, vt }, qw + 2 * kvw, h, d_stage, h_stage),
+-            .kv_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ kt, vt }, 2 * kvw, h, d_stage, h_stage),
+-            .o_proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "self_attn.o_proj.weight", &.{ h, qw })}, h, qw, d_stage, h_stage),
+-            .gate_up_fused = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{ gate, up }, 2 * c.ffn, h, d_stage, h_stage),
+-            .down_proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "mlp.down_proj.weight", &.{ h, c.ffn })}, h, c.ffn, d_stage, h_stage),
++            .qkv_fused = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{ q, kt, vt }, qw + 2 * kvw, h, d_stage, h_stage, quant),
++            .kv_fused = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{ kt, vt }, 2 * kvw, h, d_stage, h_stage, quant),
++            .o_proj = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "self_attn.o_proj.weight", &.{ h, qw })}, h, qw, d_stage, h_stage, quant),
++            .gate_up_fused = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{ gate, up }, 2 * c.ffn, h, d_stage, h_stage, quant),
++            .down_proj = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "mlp.down_proj.weight", &.{ h, c.ffn })}, h, c.ffn, d_stage, h_stage, quant),
+             .attn_conv = .{
+                 .base = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "attention_conv.base_kernel", &.{ 2, c.conv, h }), h_stage),
+-                .proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "attention_conv.kernel_projection.weight", &.{ c.dyn(), h })}, c.dyn(), h, d_stage, h_stage),
++                .proj = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "attention_conv.kernel_projection.weight", &.{ c.dyn(), h })}, c.dyn(), h, d_stage, h_stage, quant),
+             },
+             .mlp_conv = .{
+                 .base = try uploadRaw(d, s, &out.owned, sh.fds, try layerFind(mp, i, "mlp_conv.base_kernel", &.{ 2, c.conv, h }), h_stage),
+-                .proj = try packLbf11(d, s, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "mlp_conv.kernel_projection.weight", &.{ c.dyn(), h })}, c.dyn(), h, d_stage, h_stage),
++                .proj = try packMat(d, s, k, &out.owned, &ps, sh.fds, &.{try layerFind(mp, i, "mlp_conv.kernel_projection.weight", &.{ c.dyn(), h })}, c.dyn(), h, d_stage, h_stage, quant),
+             },
+         };
+     }
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index c64ff2fb..dedd1301 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -210,10 +210,24 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     );
+     const m = h.be_impl.?;
+     if (drafter_dir) |ddir| {
++        const df2_short_v: u32 = blk: {
++            const raw = env.rawText("TF_NEMOCHONK_DF2_SHORTLIST_VOCAB") orelse break :blk 32768;
++            const parsed = std.fmt.parseInt(u32, raw, 10) catch break :blk 32768;
++            break :blk if (parsed >= 2048 and parsed <= 65536) parsed else 32768;
++        };
++        const df2_quant: family.dflash2.QuantMode = blk: {
++            const raw = env.rawText("TF_NEMOCHONK_DF2_QUANT") orelse break :blk .lbf11;
++            if (std.mem.eql(u8, raw, "q4")) break :blk .q4;
++            if (std.mem.eql(u8, raw, "q8")) break :blk .q8;
++            break :blk .lbf11;
++        };
++        const df2_gb10_costs = env.read(bool, "TF_NEMOCHONK_DF2_GB10_COSTS", true) catch true;
+         h.dflash2 = try family.dflash2.Drafter.init(gpa, io, d, h.ctx.?, h.stream.?, &h.k.?, &h.model.?, ddir, .{
+             .use_shortlist = use_shortlist,
+-            .shortlist_vocab = 65536,
++            .shortlist_vocab = df2_short_v,
+             .tree_mode = true,
++            .quant = df2_quant,
++            .gb10_costs = df2_gb10_costs,
+         });
+         m.on_release = .{ .ctx = h.dflash2.?, .func = family.dflash2.Drafter.releaseStream };
+         m.on_restore = .{ .ctx = h.dflash2.?, .func = family.dflash2.Drafter.restoreFromSnap };
+diff --git a/zig/src/platform/environment_nemochonk.zig b/zig/src/platform/environment_nemochonk.zig
+index 9b5345f1..fee53e48 100644
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -5,6 +5,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1 when host RAM >= 128 GiB)" },
+     .{ .name = "TF_NEMOCHONK_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_NEMOCHONK_SHORTLIST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_NEMOCHONK_DF2_GB10_COSTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; uses GB10-calibrated verify cost curve for DFlash2)" },
++    .{ .name = "TF_NEMOCHONK_DF2_SHORTLIST_VOCAB", .scope = .cuda, .kind = .u32, .min = 2048, .max = 65536, .forms = "2048..65536 (default 32768)" },
++    .{ .name = "TF_NEMOCHONK_DF2_QUANT", .scope = .cuda, .kind = .word, .words = &.{ "lbf11", "q8", "q4" }, .forms = "lbf11, q8, or q4 (default lbf11; draft-side only, target verify stays exact)" },
+     .{ .name = "TF_NEMOCHONK_DFLASH2_SHORTLIST", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1; uses exact BF16 ASCII_64K shortlist inside DFlash2 drafter only)" },
+     .{ .name = "TF_NEMOCHONK_DFLASH2_LBF11_NAX", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1; uses bit-exact Metal 4 LBF11 NAX for 6..16-row DFlash2 projections)" },
+ };
