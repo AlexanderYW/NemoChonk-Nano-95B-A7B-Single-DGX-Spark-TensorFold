@@ -81,6 +81,7 @@ prompt-cache parity).*
 - Shrinking DFlash2 Q4 MMA from `BN=32` (4 warps) to `BN=16` (2 warps, 94 regs) regressed `block_ms` (`5.17 → 5.20 ms`) and `reasoning` 4s (`93.0 → 84.5 tok/s`).
 - Raising `DRAFTS=mtp` verify/draft cost estimates in `backend_helpers.zig` / `tree_draft.zig` made the planner draft too shallowly (`code_python` 4s `96.9 → 88.8 tok/s`).
 - Software-pipelined prefetching in target MXFP4 (`nc_experts_dec.cu`) and LBF11 (`nc_lbf11_gemv.cu`/`nc_lbf11_sk.cu`) raised `rp4` register pressure (80 regs) and regressed 3 of 4 workloads (`reasoning` `48.3 → 46.8 tok/s`).
+- `Q4` 32K shortlist head (`TF_NEMOCHONK_MTP_Q4_HEAD`) and deeper/wider `TreeConfig` (`max_depth=4, expand_max=3, stop_thresh=0.18`) for `DRAFTS=mtp` lifted `reasoning` 1s (`47.9 → 48.9 tok/s`) but slightly regressed `prose_sampled` (`37.6 → 35.7–36.6`) and `code_python` (`42.0 → 41.5–41.7`).
 
 ## What is pinned
 
