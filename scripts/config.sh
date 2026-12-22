@@ -43,7 +43,7 @@ DRAFTER_GIB=2
 #   0        no speculative drafting (--no-drafts)
 DRAFTS="${DRAFTS:-dflash2}"
 
-# Lossless CUDA SM12.1 (DGX Spark / GB10) performance flags — all default to 1 in TensorFold v1.4.7:
+# Lossless CUDA SM12.1 (DGX Spark / GB10) performance flags — all default to 1 in TensorFold v1.4.8:
 #   TF_NEMOCHONK_GRAPHS=1     CUDA Graph capture across verify widths r=1..16 (bit-exact)
 #   TF_NEMOCHONK_SHORTLIST=1  64K UTF-8 draft shortlist for DFlash2 / 32K for MTP (drafts only; target verify is exact)
 #   TF_NEMOCHONK_MTP=1        built-in MTP when DRAFTS=mtp (automatically disabled when --drafter is set)
@@ -54,21 +54,22 @@ export TF_NEMOCHONK_DF2_GB10_COSTS="${TF_NEMOCHONK_DF2_GB10_COSTS:-1}"
 export TF_NEMOCHONK_DF2_SHORTLIST_VOCAB="${TF_NEMOCHONK_DF2_SHORTLIST_VOCAB:-32768}"
 export TF_NEMOCHONK_DF2_QUANT="${TF_NEMOCHONK_DF2_QUANT:-q4}"
 
-# Engine: built from TensorFold source at TF_REF (latest main, post-v1.4.7) with Zig 0.17.0 and nvcc for SM12.1.
+# Engine: built from TensorFold source at TF_REF (v1.4.8) with Zig 0.17.0 and nvcc for SM12.1.
 # The NemoChonk CUDA backend is built via `zig build nemochonk-cuda-serve` (producing `tensorfold-nemochonk`) with
 # embedded sm_121 fatbins for all 16 NemoChonk kernels including Tree-DFlash2 (`nc_dflash2.cu`).
-# TF_REF includes post-v1.4.7 SM12.1 exactness fixes (3d015573c9), Tekken v15 grammar / parallel Tree-MTP (3e45641271),
-# and bare Mistral tool-call recovery (80ce935ce9).
+# v1.4.8 includes SM12.1 exactness fixes (3d015573c9), Tekken v15 grammar / parallel Tree-MTP (3e45641271),
+# bare Mistral tool-call recovery (80ce935ce9), Tekken v15 json_schema / canonical tools (9aee5eed14),
+# and Blackwell sm_121 cp.async + swizzled ldmatrix MMA, LBF11, GDP, and DSA speedups (bebf87c4cf).
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-dcb30798b53d3b49da5f5bf829f9460ad80c9dcc}"
+TF_REF="${TF_REF:-f72ae86d445fb05215bf9e0b594ab8bc2813db0c}"
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
-TF_RELEASE_VERSION="${TF_RELEASE_VERSION:-1.4.7}"
+TF_RELEASE_VERSION="${TF_RELEASE_VERSION:-1.4.8}"
 TF_RELEASE_URL="${TF_RELEASE_URL:-https://github.com/ashhart/TensorFold/releases/download/v${TF_RELEASE_VERSION}/tensorfold-${TF_RELEASE_VERSION}-linux-aarch64.tar.gz}"
-TF_RELEASE_AARCH64_SHA256="${TF_RELEASE_AARCH64_SHA256:-6083bfb04371858f87b5a4f3831ffe34d89aadf2201f1fb4bae350241bc32571}"
+TF_RELEASE_AARCH64_SHA256="${TF_RELEASE_AARCH64_SHA256:-fb60fe4663ece0e82bc77ec032b07b84d7f9f2fdac834b4c2373c13f52e6c4cc}"
 TF_SM="${TF_SM:-121}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
-TF_TAG="main-${TF_REF:0:7}-sm${TF_SM}"
+TF_TAG="v${TF_RELEASE_VERSION}-sm${TF_SM}"
 IMAGE="${IMAGE:-tensorfold-nemochonk:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
@@ -80,7 +81,7 @@ image_hash() {
 CONTAINER_NAME="${CONTAINER_NAME:-nemochonk-tf}"
 
 SERVED_NAME="${SERVED_NAME:-nemochonk-nano-95b}"
-# TensorFold v1.4.7 refuses to bind 0.0.0.0 without TENSORFOLD_API_KEY.
+# TensorFold v1.4.8 refuses to bind 0.0.0.0 without TENSORFOLD_API_KEY.
 # Default to loopback (127.0.0.1) when no API key is configured; set HOST=0.0.0.0 + TENSORFOLD_API_KEY for LAN access.
 if [[ -n "${TENSORFOLD_API_KEY:-}" ]]; then
   HOST="${HOST:-0.0.0.0}"
@@ -112,8 +113,13 @@ unset _default_weights_gib
 MEM_NEED_GIB="${MEM_NEED_GIB:-}"
 MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
 mem_need_gib() {
-  local cache=${PROMPT_CACHE_GIB:-16}
-  [[ "$cache" =~ ^[0-9]+$ ]] || cache=16
+  local raw=${1:-${PROMPT_CACHE_GIB:-16}} cache
+  if [[ "$raw" =~ ^([0-9]+)(\.([0-9]+))?$ ]]; then
+    cache=${BASH_REMATCH[1]}
+    [[ -n "${BASH_REMATCH[3]}" && "${BASH_REMATCH[3]}" =~ [1-9] ]] && cache=$((cache + 1))
+  else
+    cache=16
+  fi
   echo $(( WEIGHTS_GIB + cache + MEM_FLOOR_GIB + 4 ))
 }
 

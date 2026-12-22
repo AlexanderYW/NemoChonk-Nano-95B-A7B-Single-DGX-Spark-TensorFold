@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Serve NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) with TensorFold v1.4.7's native CUDA SM12.1 engine
+# Serve NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) with TensorFold v1.4.8's native CUDA SM12.1 engine
 # and TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 speculative drafter on one DGX Spark (128 GB, GB10).
 #
-# Usage: ./start.sh [restart] [extra tensorfold-native serve args]
+# Usage: ./start.sh [restart] [extra tensorfold-nemochonk serve args]
 #   ./start.sh                                 # Tree-DFlash2 (100% lossless), 131k ctx, 4 streams, 16 GiB prompt cache
 #   ./start.sh restart                         # stop, then start again; args are validated before stopping
 #   ./start.sh restart --context 262144        # larger context window
 #   DRAFTS=mtp ./start.sh restart              # built-in Tree-MTP (32K UTF-8 shortlist) instead of DFlash2
 #   DRAFTS=0 ./start.sh restart                # plain decode (--no-drafts)
 #   DRY_RUN=1 ./start.sh                       # print the docker command and exit
-# Extra arguments go to tensorfold-native serve after the defaults, so they win.
+# Extra arguments go to tensorfold-nemochonk serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  DRAFTS (dflash2 | mtp | 0), CONTEXT, PARALLEL, PROMPT_CACHE_GIB, MAX_TOKENS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
 #   files    MODEL_ID, MODEL_REVISION, DRAFTER_ID, DRAFTER_REVISION, HF_CACHE, KERNEL_CACHE, STATE_DIR
@@ -67,13 +67,23 @@ arg_value() {
   echo "$value"
 }
 
-API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
+EFF_HOST="$(arg_value --host)"; EFF_HOST="${EFF_HOST:-$HOST}"
+EFF_PORT="$(arg_value --port)"; EFF_PORT="${EFF_PORT:-$PORT}"
+API_HOST="$EFF_HOST"; [[ "$EFF_HOST" == 0.0.0.0 || "$EFF_HOST" == "::" ]] && API_HOST=127.0.0.1
 [[ "$API_HOST" == *:* ]] && API_HOST="[$API_HOST]"
-URL="http://$API_HOST:$PORT"
+URL="http://$API_HOST:$EFF_PORT"
+CURL_AUTH=()
+if [[ -n "${TENSORFOLD_API_KEY:-}" ]]; then
+  _first_key="${TENSORFOLD_API_KEY%%,*}"
+  _first_key="${_first_key#"${_first_key%%[![:space:]]*}"}"
+  _first_key="${_first_key%"${_first_key##*[![:space:]]}"}"
+  [[ -z "$_first_key" ]] || CURL_AUTH=(-H "Authorization: Bearer $_first_key")
+  unset _first_key
+fi
 
 running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 served_name() {
-  curl -s --max-time 5 "$URL/v1/models" 2>/dev/null |
+  curl -s --max-time 5 "${CURL_AUTH[@]}" "$URL/v1/models" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null
 }
 
@@ -81,7 +91,7 @@ B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
 [[ -t 1 ]] || { B=; M=; G=; D=; R=; }
 printf '\n%s  NemoChonk-Nano-95B-A7B on TensorFold v%s (%s)%s\n' "$M" "$TF_RELEASE_VERSION" "${TF_REF:0:7}" "$R"
 printf '%s  %s · drafts %s · %s at once · %s-token window · %s GiB cache · port %s%s\n\n' \
-  "$D" "$MODEL_ID" "$DRAFTS" "$(arg_value --parallel)" "$(arg_value --context)" "$(arg_value --prompt-cache-gib)" "$PORT" "$R"
+  "$D" "$MODEL_ID" "$DRAFTS" "$(arg_value --parallel)" "$(arg_value --context)" "$(arg_value --prompt-cache-gib)" "$EFF_PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -147,7 +157,7 @@ KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; 
 step 2 "Checks: arguments, previous server, port, memory"
 if (( have_image )); then
   code=0
-  docker run --rm --network none "${ENV_ARGS[@]}" --entrypoint /opt/tensorfold/native/bin/tensorfold-nemochonk "$IMAGE" \
+  docker run --rm --network none "${ENV_ARGS[@]}" "${KEY_ARGS[@]}" --entrypoint /opt/tensorfold/native/bin/tensorfold-nemochonk "$IMAGE" \
     serve /nonexistent/argument-check --name "$SERVED_NAME" --host "$HOST" --port "$PORT" "${SERVE_ARGS[@]}" "${USER_ARGS[@]}" \
     >/dev/null 2>"$STATE_DIR/args.err" || code=$?
   if (( code == 2 )) || ! grep -q 'neither a directory' "$STATE_DIR/args.err"; then
@@ -169,14 +179,14 @@ if (( ! DRY )) && docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME
   docker logs "$CONTAINER_NAME" > "$LOG_DIR/$(date +%Y%m%d-%H%M%S).log" 2>&1 || true
   docker rm -f "$CONTAINER_NAME" >/dev/null
 fi
-if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
-  (( DRY )) && log "DRY_RUN: port $PORT is in use" ||
-    die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
+if ss -ltn "sport = :$EFF_PORT" 2>/dev/null | grep -q LISTEN; then
+  (( DRY )) && log "DRY_RUN: port $EFF_PORT is in use" ||
+    die "port $EFF_PORT is already in use: $(ss -ltnp "sport = :$EFF_PORT" 2>/dev/null | tail -n +2)"
 fi
-need_gib=${MEM_NEED_GIB:-$(mem_need_gib)}
+need_gib=${MEM_NEED_GIB:-$(mem_need_gib "$(arg_value --prompt-cache-gib)")}
 avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)
 if (( avail_gb >= need_gib )); then
-  log "Arguments OK, port $PORT free, ${avail_gb} GiB memory available (needs ~$need_gib GiB at start)"
+  log "Arguments OK, port $EFF_PORT free, ${avail_gb} GiB memory available (needs ~$need_gib GiB at start)"
 else
   msg="only ${avail_gb} GiB memory available; this configuration needs ~$need_gib GiB (MemAvailable)"
   if (( DRY )) || [[ "${MEM_CHECK:-1}" == 0 ]]; then warn "$msg"; else die "$msg (MEM_CHECK=0 starts anyway)"; fi
@@ -248,20 +258,20 @@ log "Server answered after ${LOADED_S}s"
 step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$SERVED_NAME")
 body="{\"model\": \"$SERVED\", \"max_tokens\": 32, \"temperature\": 0, \"chat_template_kwargs\": {\"enable_thinking\": false}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK only.\"}]}"
-if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+if smoke=$(curl -s --max-time 180 "${CURL_AUTH[@]}" "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
            python3 -c 'import json,sys; r = json.load(sys.stdin); c = r["choices"][0]["message"].get("content") or ""; assert c.strip(); print(repr(c.strip()[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"
 else
   fail "the smoke test request failed; the server is still running"
 fi
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-[[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
-printf '\n%s  ✔ %s is now LIVE on port %s%s\n\n' "$G" "$SERVED" "$PORT" "$R"
+[[ "$EFF_HOST" == 0.0.0.0 || "$EFF_HOST" == "::" ]] || IP="$EFF_HOST"
+printf '\n%s  ✔ %s is now LIVE on port %s%s\n\n' "$G" "$SERVED" "$EFF_PORT" "$R"
 cat <<EOF
-    API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED)
+    API      http://${IP:-<spark-address>}:$EFF_PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
-    Model    $MODEL_ID @ ${MODEL_REVISION:0:8} (bit-exact LBF11 BF16 + native MXFP4)
-    Drafts   $DRAFTS$( [[ "$DRAFTS" == dflash2 ]] && printf " (%s @ %s, 100%% lossless)" "$DRAFTER_ID" "${DRAFTER_REVISION:0:8}" || true)
+    Model    $MODEL_ID @ ${rev:0:8} (bit-exact LBF11 BF16 + native MXFP4)
+    Drafts   $DRAFTS$( [[ "$DRAFTS" == dflash2 ]] && printf " (%s @ %s, 100%% lossless)" "$DRAFTER_ID" "${drev:0:8}" || true)
     Window   $(arg_value --context) tokens · $(arg_value --parallel) at once · $(arg_value --prompt-cache-gib) GiB prompt cache
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart

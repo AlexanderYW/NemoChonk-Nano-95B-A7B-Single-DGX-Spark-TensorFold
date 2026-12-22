@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the TensorFold v1.4.7 Docker image for DGX Spark (aarch64, CUDA SM12.1) and download the NemoChonk Nano
+# Build the TensorFold v1.4.8 Docker image for DGX Spark (aarch64, CUDA SM12.1) and download the NemoChonk Nano
 # target checkpoint + TensorFold DFlash2 drafter into HF_CACHE. Safe to re-run; skips steps that are already ready.
 #
 # Usage: scripts/prepare.sh [--rebuild] [--image-only] [--download-only]
@@ -70,6 +70,16 @@ RUN set -eux; \
     git fetch --depth 1 origin "$TF_REF"; \
     git checkout -q --detach FETCH_HEAD
 
+RUN set -eux; \
+    curl -fsSL "$TF_RELEASE_URL" -o /tmp/tf.tar.gz; \
+    echo "${TF_RELEASE_AARCH64_SHA256}  /tmp/tf.tar.gz" | sha256sum -c -; \
+    mkdir -p /tmp/tf-rel /opt/tensorfold/native/lib /opt/tensorfold/share/doc/tensorfold; \
+    tar -xzf /tmp/tf.tar.gz --strip-components=1 -C /tmp/tf-rel; \
+    cp -a /tmp/tf-rel/lib/libtfgrammar.so /opt/tensorfold/native/lib/; \
+    cp -a /tmp/tf-rel/LICENSE /tmp/tf-rel/NOTICE /tmp/tf-rel/THIRD_PARTY_NOTICES.md \
+          /tmp/tf-rel/LICENSES /opt/tensorfold/share/doc/tensorfold/ 2>/dev/null || true; \
+    rm -rf /tmp/tf.tar.gz /tmp/tf-rel
+
 COPY patches/ /tmp/patches/
 RUN set -eux; \
     cd /tensorfold; \
@@ -81,16 +91,6 @@ RUN set -eux; \
       -Dnemochonk-sm="${TF_SM}" \
       -Doptimize=fast \
       --prefix /opt/tensorfold/native
-
-RUN set -eux; \
-    curl -fsSL "$TF_RELEASE_URL" -o /tmp/tf.tar.gz; \
-    echo "${TF_RELEASE_AARCH64_SHA256}  /tmp/tf.tar.gz" | sha256sum -c -; \
-    mkdir -p /tmp/tf-rel /opt/tensorfold/native/lib /opt/tensorfold/share/doc/tensorfold; \
-    tar -xzf /tmp/tf.tar.gz --strip-components=1 -C /tmp/tf-rel; \
-    cp -a /tmp/tf-rel/lib/libtfgrammar.so /opt/tensorfold/native/lib/; \
-    cp -a /tmp/tf-rel/LICENSE /tmp/tf-rel/NOTICE /tmp/tf-rel/THIRD_PARTY_NOTICES.md \
-          /tmp/tf-rel/LICENSES /opt/tensorfold/share/doc/tensorfold/ 2>/dev/null || true; \
-    rm -rf /tmp/tf.tar.gz /tmp/tf-rel
 
 FROM ${BASE_IMAGE}
 ARG TF_REF
@@ -148,10 +148,11 @@ download_repo() {
     hf "${args[@]}"
   elif command -v python3 >/dev/null; then
     log "Downloading $label ($repo_id${rev:+ @ ${rev:0:8}}) via huggingface_hub..."
-    HF_HOME="$HF_CACHE" python3 -c "
+    HF_HOME="$HF_CACHE" python3 - "$repo_id" "$rev" "$HF_CACHE/hub" <<'PY'
+import sys
 from huggingface_hub import snapshot_download
-snapshot_download(repo_id='$repo_id', revision='${rev}' or None, cache_dir='$HF_CACHE/hub')
-"
+snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2] or None, cache_dir=sys.argv[3])
+PY
   else
     die "neither 'hf' CLI nor python3 huggingface_hub is available to download $repo_id"
   fi
@@ -159,7 +160,11 @@ snapshot_download(repo_id='$repo_id', revision='${rev}' or None, cache_dir='$HF_
 
 if (( DO_DOWNLOAD )); then
   avail=$(free_gb "$HF_CACHE")
-  model_ok=0; [[ -f "$HF_CACHE/$(model_sub)/params.json" || -f "$HF_CACHE/$(model_sub)/config.json" ]] && model_ok=1
+  model_dir="$HF_CACHE/$(model_sub)"
+  model_ok=0
+  if [[ -f "$model_dir/params.json" || -f "$model_dir/config.json" ]] && compgen -G "$model_dir/*.safetensors" >/dev/null; then
+    model_ok=1
+  fi
   drafter_ok=0; [[ -f "$HF_CACHE/$(drafter_sub)/config.json" && -f "$HF_CACHE/$(drafter_sub)/model.safetensors" ]] && drafter_ok=1
 
   if (( ! model_ok )) && [[ -n "$avail" && "$avail" -lt "$MIN_FREE_GB" ]]; then
