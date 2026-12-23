@@ -87,8 +87,11 @@ served_name() {
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null
 }
 
-B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
+B=$'\033[1m'; M=$'\033[1;38;2;255;130;5m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
 [[ -t 1 ]] || { B=; M=; G=; D=; R=; }
+source ./scripts/banner.sh
+[[ -t 1 ]] && echo
+banner
 printf '\n%s  NemoChonk-Nano-95B-A7B on TensorFold v%s (%s)%s\n' "$M" "$TF_RELEASE_VERSION" "${TF_REF:0:7}" "$R"
 printf '%s  %s · drafts %s · %s at once · %s-token window · %s GiB cache · port %s%s\n\n' \
   "$D" "$MODEL_ID" "$DRAFTS" "$(arg_value --parallel)" "$(arg_value --context)" "$(arg_value --prompt-cache-gib)" "$EFF_PORT" "$R"
