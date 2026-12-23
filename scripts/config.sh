@@ -104,10 +104,17 @@ TOP_K="${TOP_K:-0}"
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-8}"
 export TENSORFOLD_NO_UPDATE_CHECK="${TENSORFOLD_NO_UPDATE_CHECK:-1}"
 
+# Vision (Pixtral 30-layer ViT): enabled by default (~1.5 GiB VRAM incl. scratch). Audio and video are not in this model.
+VISION="${VISION:-1}"
+VISION_IMAGE_TOKENS="${VISION_IMAGE_TOKENS:-}"
+VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-}"
+VISION_IMAGE_SHARE="${VISION_IMAGE_SHARE:-}"
+
 # Memory estimate for a 121 GiB visible DGX Spark (GB10 unified memory):
-#   Target weights (~59 GiB) + optional DFlash2 (~2 GiB) + KV/state/prompt-cache + 8 GiB reserve.
+#   Target weights (~59 GiB) + optional DFlash2 (~2 GiB) + optional Pixtral ViT (~2 GiB) + KV/state/prompt-cache + 8 GiB reserve.
 _default_weights_gib=60
 [[ "$DRAFTS" == dflash2 ]] && _default_weights_gib=62
+[[ "$VISION" == 1 ]] && _default_weights_gib=$((_default_weights_gib + 2))
 WEIGHTS_GIB="${WEIGHTS_GIB:-$_default_weights_gib}"
 unset _default_weights_gib
 MEM_NEED_GIB="${MEM_NEED_GIB:-}"

@@ -36,6 +36,7 @@ for arg in "$@"; do
 done
 
 [[ "$DRAFTS" =~ ^(dflash2|mtp|0)$ ]] || die "DRAFTS is dflash2, mtp, or 0, not $DRAFTS"
+[[ "$VISION" =~ ^(0|1)$ ]] || die "VISION is 0 or 1, not $VISION"
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576, not $CONTEXT"
 [[ "$PARALLEL" =~ ^[1-8]$ ]] || die "PARALLEL is 1 to 8, not $PARALLEL"
 [[ "$PROMPT_CACHE_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "PROMPT_CACHE_GIB is a non-negative number, not $PROMPT_CACHE_GIB"
@@ -53,6 +54,12 @@ SERVE_ARGS=(
 )
 if [[ "$DRAFTS" == 0 ]]; then
   SERVE_ARGS+=(--no-drafts)
+fi
+if [[ "$VISION" == 1 ]]; then
+  SERVE_ARGS+=(--vision)
+  [[ -z "$VISION_IMAGE_TOKENS" ]] || SERVE_ARGS+=(--vision-image-tokens "$VISION_IMAGE_TOKENS")
+  [[ -z "$VISION_MAX_IMAGES" ]] || SERVE_ARGS+=(--vision-max-images "$VISION_MAX_IMAGES")
+  [[ -z "$VISION_IMAGE_SHARE" ]] || SERVE_ARGS+=(--vision-image-share "$VISION_IMAGE_SHARE")
 fi
 
 arg_value() {

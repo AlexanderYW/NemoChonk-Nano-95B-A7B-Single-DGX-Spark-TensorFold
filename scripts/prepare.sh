@@ -92,12 +92,37 @@ RUN set -eux; \
       -Doptimize=fast \
       --prefix /opt/tensorfold/native
 
+FROM ${BASE_IMAGE} AS codecs
+RUN set -eux; \
+    apt-get update -qq && \
+    apt-get install -y --no-install-recommends ca-certificates curl cmake ninja-build gcc g++ && \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /tmp/codecs /opt/codecs/lib; \
+    curl -fsSL "https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz" | tar -xz -C /tmp/codecs; \
+    cmake -S /tmp/codecs/libwebp-1.6.0 -B /tmp/codecs/build-webp -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=ON \
+      -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF \
+      -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF \
+      -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_LIBWEBPMUX=OFF -DWEBP_BUILD_WEBPMUX=OFF \
+      -DWEBP_BUILD_EXTRAS=OFF -DWEBP_BUILD_LIBWEBPDECODER=ON; \
+    cmake --build /tmp/codecs/build-webp --target webpdecoder; \
+    cp -a /tmp/codecs/build-webp/libwebpdecoder.so* /opt/codecs/lib/; \
+    curl -fsSL "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.4.1/libjpeg-turbo-3.1.4.1.tar.gz" | tar -xz -C /tmp/codecs; \
+    cmake -S /tmp/codecs/libjpeg-turbo-3.1.4.1 -B /tmp/codecs/build-jpeg -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DWITH_TURBOJPEG=ON -DWITH_TOOLS=OFF; \
+    cmake --build /tmp/codecs/build-jpeg --target turbojpeg; \
+    cp -a /tmp/codecs/build-jpeg/libturbojpeg.so* /opt/codecs/lib/; \
+    rm -rf /tmp/codecs
+
 FROM ${BASE_IMAGE}
 ARG TF_REF
 ARG TF_SM
 ARG TF_HASH
 
 COPY --from=builder /opt/tensorfold /opt/tensorfold
+COPY --from=codecs /opt/codecs/lib/ /opt/tensorfold/native/lib/
 RUN ln -sf /opt/tensorfold/native/bin/tensorfold-nemochonk /usr/local/bin/tensorfold-nemochonk && \
     /opt/tensorfold/native/bin/tensorfold-nemochonk --version || true
 
