@@ -60,21 +60,27 @@ prompt-cache parity).*
 | `q8`, `32768`, `gb10_costs=1` | 8.49 ms | 1.63 GiB | **34.5** / 82.2 | 34.1 / 67.5 | 31.6 / 94.5 | 45.1 / 74.5 | **8/8 PASS** |
 | `q4`, `32768`, `gb10_costs=1` (v1) | 8.08 ms | 1.13 GiB | 34.0 / **88.9** | **36.4** / **70.8** | 32.2 / 91.4 | **45.8** / 80.1 | **8/8 PASS** |
 | `q4`, `32768`, `qhead` + `copy_first` + `plain_guard` + 0-spill `r8`/`gate_down` (v2, 3-run) | 7.67 ms | 1.13 GiB | 35.1 / 83.2 | 35.5 / 70.0 | 32.7 / **96.1** | 44.3 / 83.9 | **8/8 PASS** |
-| **`q4`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs + 0-spill LBF11 (default, 3-run)** | **2.83 ms** | **1.13 GiB** | 37.1 / 85.2 | **37.9 / 78.2** | 35.8 / 81.4 | **48.3 / 87.6** | **8/8 PASS** |
-| `q4h8` (`q4` body + `q8` head), `32768`, `BN=32` MMA + CUDA Graphs | 3.07 ms | 1.13 GiB | **38.5 / 85.7** | 36.1 / 77.9 | 35.8 / 81.2 | 48.1 / 81.0 | 7/8 PASS\* |
+| `q4`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs + 0-spill LBF11 (v3, 3-run) | **2.83 ms** | **1.13 GiB** | 37.1 / 85.2 | **37.9** / 78.2 | 35.8 / 81.4 | **48.3** / 87.6 | **8/8 PASS** |
+| **`q4`, `32768`, single-pass `r16`/`rp8_gt4` + batched multi-stream DFlash2 + multi-stream & >2K CUDA Graphs + GPU Gumbel sampler (default, 3-run)** | **2.84 ms** | 1.17 GiB | 37.3 / **92.8** | **37.9 / 80.3** | 35.1 / **106.3** | 46.0 / **93.6** | **8/8 PASS** |
+| `q4h8` (`q4` body + `q8` head), `32768`, `BN=32` MMA + CUDA Graphs | 3.07 ms | 1.13 GiB | **38.5** / 85.7 | 36.1 / 77.9 | 35.8 / 81.2 | 48.1 / 81.0 | 7/8 PASS\* |
 | `q8`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs | 4.47 ms | 1.63 GiB | 36.8 / 81.4 | 37.4 / 75.3 | **36.2** / 88.0 | 47.9 / 85.1 | **8/8 PASS** |
 | `q4`, `16384`, `gb10_costs=1` | 7.54 ms | 1.13 GiB | 32.4 / 81.4 | 33.4 / 74.1 | 31.0 / 97.5 | 42.0 / 85.0 | 7/8 PASS\* |
 
-**`DRAFTS=mtp` with both 0-spill fixes (`r8` `lm_head` + `r8/r4` `gate_down`, 3-run, `60.01 GiB` VRAM, **8/8 ALL PASSED**):**
-- `prose_greedy`: **40.7 tok/s** (1s) / **85.2 tok/s** (4s agg) *(was 40.1 / 86.8)*
-- `prose_sampled`: **37.6 tok/s** (1s) / **80.4 tok/s** (4s agg) *(was 35.9 / 86.7)*
-- `code_python`: **42.0 tok/s** (1s) / **96.9 tok/s** (4s agg) *(was 40.6 / 91.2)*
-- `reasoning`: **47.9 tok/s** (1s) / **107.0 tok/s** (4s agg) *(was 48.4 / 123.2)*
+**`DRAFTS=mtp` with the full patch (`r16`/`rp8_gt4` + batched multi-stream MTP + multi-stream & >2K CUDA Graphs + GPU Gumbel sampler, 3-run, `60.01 GiB` VRAM):**
+- `prose_greedy`: **37.9 tok/s** (1s) / **94.4 tok/s** (4s agg) *(was 40.7 / 85.2, **+10.8% 4s**)*
+- `prose_sampled`: **37.8 tok/s** (1s) / **91.1 tok/s** (4s agg) *(was 37.6 / 80.4, **+13.3% 4s**)*
+- `code_python`: **39.4 tok/s** (1s) / **117.4 tok/s** (4s agg) *(was 42.0 / 96.9, **+21.2% 4s**)*
+- `reasoning`: **49.3 tok/s** (1s) / **126.1 tok/s** (4s agg) *(was 47.9 / 107.0, **+17.9% 4s**)*
+- Cold prefill (9,019 tokens): **2,222 tok/s** (`4.06s`; `2,255 tok/s` / `4.00s` on `DFlash2`)
 
 **What [`patches/0001-gb10-dflash2-perf.patch`](patches/0001-gb10-dflash2-perf.patch) landed (100% lossless target verify):**
-- **Target `nc_lbf11_*` spill fixes (`nc_lbf11_sk.cu`, `nc_lbf11_gemv.cu`):** Replaced `xp[RB]` pointer arrays with base pointer + stride on `r8` `lm_head`, `r8`/`r4`/`r2` `gate_down`, `r8` GEMV, and `sk2/3/4_r8` / `sk4_gd_r8` (**`0B` stack, `0B` spill**), lifting **both** `DFlash2` and `MTP` (and lifting 9K cold prefill from `1,973 → 2,250 tok/s`).
-- **In-memory `q4`/`q8` DFlash2 weights, 32K `qhead`, `BN=32` 8×-prefetch `m16n8k16` Tensor Core MMA, & DFlash2 CUDA Graphs (`nc_dflash2.cu`, `dflash2*.zig`):** Single-pass Tensor Core MMA over `Wq` with 8× weight/scale MLP prefetching (`0B` spill) + full `encodeBlock` CUDA Graph capture (`prep_g`, `attend_g`, `attend_merge_g` with device-side `dyn_pos`). Cuts `block_ms` by **76%** (`11.58 → 2.83 ms`, near GB10's 1.95 ms memory roofline) and saves **0.50 GiB VRAM** (`58.98 GiB` total), lifting `DFlash2` `reasoning` to **48.3 tok/s** (1s) / **87.6 tok/s** (4s) and `prose_sampled` to **37.9 tok/s** (1s) / **78.2 tok/s** (4s).
-- **GB10 cost curve, `.copy_first = true`, `.plain_guard = true`, `.limit_shared_drafts = true` (`dflash2.zig`):** Calibrates the planner for GB10's 273 GB/s unified memory, checks context copies before neural drafting, and lets plain rounds compete with drafted rounds when concurrency makes drafting too costly.
+- **Target `nc_lbf11_*` spill fixes + single-pass `r16` LBF11 & `rp8_gt4` MXFP4 (`nc_lbf11_sk.cu`, `nc_lbf11_gemv.cu`, `nc_experts_dec.cu`, `layer.zig`):** Replaced `xp[RB]` pointer arrays with base pointer + stride (`0B` stack, `0B` spill), added single-pass `r16` LBF11 kernels (`rows = 9..16` read dense/head weights once instead of twice), and split routed MXFP4 into `rp4_m4` (`count <= 4`, 69/76 regs, 0 spill) + `rp8_gt4` (`count >= 5`, 8 tokens/weight pass, 0 spill).
+- **Multi-stream (`nseg = 1..8`) & long-context (`>2K`) CUDA Graphs (`forward_graphs.zig`, `backend.zig`):** Replaced `long_ctx: bool` with `nseg` and power-of-2 `sparse_bkt` bucketing (128-entry ring cache), enabling CUDA Graph replay for multi-stream verify and `>2048`-token sparse DSA contexts.
+- **Batched multi-stream DFlash2 & MTP drafting (`dflash2_state.zig`, `dflash2_forward.zig`, `dflash2.zig`, `backend.zig`, `backend_helpers.zig`):** Added `absorbBatch` + `encodeBlockBatch` (single weight read across up to 8 streams, +0.03 GiB VRAM, `.batched = true`) and batched multi-stream MTP drafting (`f.draft_streams = true`, 1 `encodeMtpEx` + 1 `lmheadArgmaxMr` per depth step + 1 final sync). Lifts 4-stream `code_python` to **106.3 tok/s** (`DFlash2`, +30.6%) and **117.4 tok/s** (`MTP`, +21.2%), and `MTP` `reasoning` to **126.1 tok/s** (+17.9%).
+- **GPU-side exact Gumbel-max sampling (`nc_route.cu`, `forward.zig`, `forward_graphs.zig`, `backend.zig`, `round.zig`):** Keeps unmasked `T > 0, top_k == 0, top_p >= 1.0` sampling on GPU (bit-exact with `lanes.gpu_full.sample`), avoiding 1 MB/row logit DtoH copies (+30–35% faster drafted sampled decode on `top_p=1.0`, verified bit-identical across CPU, GPU drafted/plain, and 4 concurrent streams).
+- **Upstream `nc_dsa_kv_ix_write` shared-memory WAR race fix (`nc_dsa.cu`):** Separated `part_s[4]`, `part_v[4]`, `part_m[4]` reductions in FP8 indexer key quantization (caught by `compute-sanitizer --tool racecheck`; 0 hazards, 23 regs, 0 spill).
+- **In-memory `q4`/`q8` DFlash2 weights, 32K `qhead`, `BN=32` 8×-prefetch `m16n8k16` Tensor Core MMA, & DFlash2 CUDA Graphs (`nc_dflash2.cu`, `dflash2*.zig`):** Single-pass Tensor Core MMA over `Wq` with 8× weight/scale MLP prefetching (`0B` spill) + full `encodeBlock` CUDA Graph capture (`prep_g`, `attend_g`, `attend_merge_g` with device-side `dyn_pos`). Cuts `block_ms` by **76%** (`11.58 → 2.84 ms`, near GB10's 1.95 ms memory roofline) and saves **0.46 GiB VRAM** (`59.01 GiB` total).
+- **GB10 cost curve, `.copy_first = true`, `.plain_guard = true`, `.limit_shared_drafts = true` (`dflash2.zig`):** Calibrates the planner for GB10's 273 GB/s unified memory with single-pass `r16` verify costs, checks context copies before neural drafting, and lets plain rounds compete with drafted rounds when concurrency makes drafting too costly.
 
 **What didn't help (tested and reverted):**
 - Switching `nc_df2_q4_gemv` from coalesced 128B/warp `uint32_t` loads (`r0 += 8`) to strided `uint4` loads (`r0 += 16`) regressed `block_ms` to `9.47–11.55 ms`.

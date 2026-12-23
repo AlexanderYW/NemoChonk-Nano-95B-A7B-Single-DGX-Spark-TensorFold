@@ -446,8 +446,343 @@ index 9307218e..0f30aa57 100644
 +    Df2QGemvArgs a) {
 +  nc_df2_q_mma_impl<false>(X, Wq, Wsc, Y, a);
 +}
+diff --git a/zig/kernels/cuda/nemochonk/nc_dsa.cu b/zig/kernels/cuda/nemochonk/nc_dsa.cu
+index 5e2135ae..547e0b29 100644
+--- a/zig/kernels/cuda/nemochonk/nc_dsa.cu
++++ b/zig/kernels/cuda/nemochonk/nc_dsa.cu
+@@ -22,7 +22,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_kv_ix_write(
+     uint8_t* __restrict__ ix_cache,
+     const DsaRow* __restrict__ mrows,
+     DsaArgs a) {
+-  __shared__ float part[8];
++  __shared__ float part_s[4], part_v[4], part_m[4];
+   const uint32_t r = blockIdx.x;
+   const uint32_t t = threadIdx.x;
+   const uint32_t sg = t >> 5;
+@@ -43,27 +43,27 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_kv_ix_write(
+     if (t < IDX_DIM) {
+       x = __bfloat162float(qkv_row[4608u + t]);
+       const float s = nc_warp_sum(x);
+-      if (lane == 0u) part[sg] = s;
++      if (lane == 0u) part_s[sg] = s;
+     }
+     __syncthreads();
+     float diff = 0.0f;
+     if (t < IDX_DIM) {
+-      const float mean = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
++      const float mean = (part_s[0] + part_s[1] + part_s[2] + part_s[3]) * (1.0f / 128.0f);
+       diff = x - mean;
+       const float v = nc_warp_sum(diff * diff);
+-      if (lane == 0u) part[sg] = v;
++      if (lane == 0u) part_v[sg] = v;
+     }
+     __syncthreads();
+     float normed = 0.0f;
+     if (t < IDX_DIM) {
+-      const float var = (part[0] + part[1] + part[2] + part[3]) * (1.0f / 128.0f);
++      const float var = (part_v[0] + part_v[1] + part_v[2] + part_v[3]) * (1.0f / 128.0f);
+       normed = nc_bf16_round(fmaf(diff * rsqrtf(var + 1e-6f), __bfloat162float(ln_w[t]), __bfloat162float(ln_b[t])));
+       const float am = nc_warp_max(fabsf(normed));
+-      if (lane == 0u) part[sg] = am;
++      if (lane == 0u) part_m[sg] = am;
+     }
+     __syncthreads();
+     if (t < IDX_DIM) {
+-      const float amax = fmaxf(fmaxf(part[0], part[1]), fmaxf(part[2], part[3]));
++      const float amax = fmaxf(fmaxf(part_m[0], part_m[1]), fmaxf(part_m[2], part_m[3]));
+       const uint8_t e8 = nc_amax_to_e8m0(fmaxf(amax, 1e-10f));
+       const float sc = nc_e8m0(e8);
+       const float inv = (e8 == 0u || sc == 0.0f) ? 0.0f : (1.0f / sc);
+diff --git a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+index 8b012e49..ccf7a842 100644
+--- a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+@@ -294,7 +294,7 @@ __device__ __forceinline__ void nc_w1_rp4_smem_run(
+   }
+ }
+ 
+-// Batched MXFP4 w1 (MTP verify): MAX_M=4 skips count>4 for concurrent MMA16; MAX_M=0 handles arbitrary count.
++// Batched MXFP4 w1 (MTP verify): MAX_M=4 skips count>4; MAX_M=0 handles arbitrary count (r0+=4, low-reg 0-spill).
+ template <uint32_t MAX_M>
+ __device__ __forceinline__ void nc_xp_w1_rp4_impl(
+     const __nv_bfloat16* __restrict__ X,
+@@ -346,6 +346,84 @@ __device__ __forceinline__ void nc_xp_w1_rp4_impl(
+   }
+ }
+ 
++// Hot-expert MXFP4 w1 for count >= 5: 8 tokens per single weight pass (1 row/8-lane group = <=56 regs, 0 spill!).
++extern "C" __global__ void __launch_bounds__(128) nc_xp_w1_rp8_gt4(
++    const __nv_bfloat16* __restrict__ X, const ExpertPtrs* __restrict__ table,
++    const uint32_t* __restrict__ slots, const uint32_t* __restrict__ nslots,
++    const uint32_t* __restrict__ pairs, __nv_bfloat16* __restrict__ act, XpArgs a) {
++  if (blockIdx.y >= nslots[0]) return;
++  const uint32_t count = slots[3u * blockIdx.y + 2u];
++  if (count <= 4u) return;
++  __shared__ uint4 sm_x[8][96];
++  const uint32_t tid = threadIdx.x;
++  const uint32_t sg = tid >> 5;
++  const uint32_t lane = tid & 31u;
++  const uint32_t n0 = (blockIdx.x * 4u + sg) * 8u + (lane >> 3) * 2u;
++  const uint32_t n1 = n0 + 1u;
++  const bool live0 = n0 < a.N;
++  const bool has1 = n1 < a.N;
++  const uint32_t c = lane & 7u;
++  const uint32_t e = slots[3u * blockIdx.y + 0u];
++  const uint32_t first = slots[3u * blockIdx.y + 1u];
++  const ExpertPtrs w = table[e];
++  const uint32_t rowb = a.K >> 1;
++  const uint32_t groups = a.K >> 5;
++  const uint32_t x_u4 = a.K >> 3;
++  const uint8_t* wp0 = w.w1p + static_cast<uint64_t>(live0 ? n0 : 0u) * rowb;
++  const uint8_t* ws0 = w.w1s + static_cast<uint64_t>(live0 ? n0 : 0u) * groups;
++  const uint8_t* wp1 = w.w1p + static_cast<uint64_t>(has1 ? n1 : (live0 ? n0 : 0u)) * rowb;
++  const uint8_t* ws1 = w.w1s + static_cast<uint64_t>(has1 ? n1 : (live0 ? n0 : 0u)) * groups;
++
++  for (uint32_t r0 = 0; r0 < count; r0 += 8u) {
++    const uint32_t rem = count - r0;
++    const uint32_t rn = rem < 8u ? rem : 8u;
++    for (uint32_t r = 0; r < rn; ++r) {
++      const uint32_t src_row = pairs[first + r0 + r] / a.topk;
++      if (tid < x_u4) sm_x[r][tid] = __ldg(reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(src_row) * a.K) + tid);
++    }
++    __syncthreads();
++    if (live0) {
++      float acc0[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++      float acc1[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++      for (uint32_t g = c; g < groups; g += 8u) {
++        const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(wp0 + g * 16u));
++        const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(wp1 + g * 16u));
++        const float sc0 = nc_e8m0_fp4(__ldg(ws0 + g));
++        const float sc1 = nc_e8m0_fp4(__ldg(ws1 + g));
++#pragma unroll
++        for (int r = 0; r < 8; ++r) {
++          if (static_cast<uint32_t>(r) < rn) {
++            const uint4* xq = sm_x[r] + g * 4u;
++            float g0 = 0.0f, g1 = 0.0f;
++            { const uint4 xv = xq[0]; const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++              g0 = nc_fp4_dot8(q0.x, xa, xb, g0); g1 = nc_fp4_dot8(q1.x, xa, xb, g1); }
++            { const uint4 xv = xq[1]; const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++              g0 = nc_fp4_dot8(q0.y, xa, xb, g0); g1 = nc_fp4_dot8(q1.y, xa, xb, g1); }
++            { const uint4 xv = xq[2]; const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++              g0 = nc_fp4_dot8(q0.z, xa, xb, g0); g1 = nc_fp4_dot8(q1.z, xa, xb, g1); }
++            { const uint4 xv = xq[3]; const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++              g0 = nc_fp4_dot8(q0.w, xa, xb, g0); g1 = nc_fp4_dot8(q1.w, xa, xb, g1); }
++            acc0[r] = fmaf(g0, sc0, acc0[r]);
++            acc1[r] = fmaf(g1, sc1, acc1[r]);
++          }
++        }
++      }
++#pragma unroll
++      for (int r = 0; r < 8; ++r) {
++        if (static_cast<uint32_t>(r) < rn) {
++          const float v0 = nc_tree8(acc0[r]), v1 = nc_tree8(acc1[r]);
++          if (c == 0u) {
++            const uint64_t base = static_cast<uint64_t>(first + r0 + static_cast<uint32_t>(r)) * a.N;
++            act[base + n0] = __float2bfloat16(nc_clamped_relu2(v0, a.clamp_scale));
++            if (has1) act[base + n1] = __float2bfloat16(nc_clamped_relu2(v1, a.clamp_scale));
++          }
++        }
++      }
++    }
++    if (r0 + 8u < count) __syncthreads();
++  }
++}
++
+ extern "C" __global__ void __launch_bounds__(128) nc_xp_w1_rp4(
+     const __nv_bfloat16* __restrict__ X, const ExpertPtrs* __restrict__ table,
+     const uint32_t* __restrict__ slots, const uint32_t* __restrict__ nslots,
+@@ -362,47 +440,67 @@ extern "C" __global__ void __launch_bounds__(128) nc_xp_w1_rp4_m4(
+ 
+ template <int RN>
+ __device__ __forceinline__ void nc_w2_rp4_2row_run(
+-    const __nv_bfloat16* const (&xp)[RN], const uint8_t* wp0, const uint8_t* ws0,
++    const __nv_bfloat16* act_base, uint32_t K, const uint8_t* wp0, const uint8_t* ws0,
+     const uint8_t* wp1, const uint8_t* ws1, __nv_bfloat16* xout,
+     uint32_t groups, uint32_t N, uint32_t first_r0, uint32_t n0, bool has1, uint32_t lane) {
+   float acc0[RN], acc1[RN];
+ #pragma unroll
+   for (int r = 0; r < RN; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
++  const uint4* act_u4 = reinterpret_cast<const uint4*>(act_base);
++  const uint64_t k_u4 = static_cast<uint64_t>(K) >> 3;
+   for (uint32_t g = lane; g < groups; g += 32u) {
+     const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(wp0 + g * 16u));
+     const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(wp1 + g * 16u));
+     const float sc0 = nc_e8m0_fp4(__ldg(ws0 + g));
+     const float sc1 = nc_e8m0_fp4(__ldg(ws1 + g));
+-    const uint32_t k0 = g << 5;
+-    float g0[RN], g1[RN];
++    const uint32_t k0_u4 = g << 2;
++    if constexpr (RN <= 4) {
++      float g0[RN], g1[RN];
+ #pragma unroll
+-    for (int r = 0; r < RN; ++r) { g0[r] = 0.0f; g1[r] = 0.0f; }
++      for (int r = 0; r < RN; ++r) { g0[r] = 0.0f; g1[r] = 0.0f; }
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) {
+-      const uint32_t w0 = (j == 0) ? q0.x : (j == 1 ? q0.y : (j == 2 ? q0.z : q0.w));
+-      const uint32_t w1 = (j == 0) ? q1.x : (j == 1 ? q1.y : (j == 2 ? q1.z : q1.w));
+-      const float2 f0 = nc_fp4_pair(w0 & 0xFFu), f1 = nc_fp4_pair((w0 >> 8) & 0xFFu);
+-      const float2 f2 = nc_fp4_pair((w0 >> 16) & 0xFFu), f3 = nc_fp4_pair(w0 >> 24);
+-      const float2 h0 = nc_fp4_pair(w1 & 0xFFu), h1 = nc_fp4_pair((w1 >> 8) & 0xFFu);
+-      const float2 h2 = nc_fp4_pair((w1 >> 16) & 0xFFu), h3 = nc_fp4_pair(w1 >> 24);
++      for (int j = 0; j < 4; ++j) {
++        const uint32_t w0 = (j == 0) ? q0.x : (j == 1 ? q0.y : (j == 2 ? q0.z : q0.w));
++        const uint32_t w1 = (j == 0) ? q1.x : (j == 1 ? q1.y : (j == 2 ? q1.z : q1.w));
++        const float2 f0 = nc_fp4_pair(w0 & 0xFFu), f1 = nc_fp4_pair((w0 >> 8) & 0xFFu);
++        const float2 f2 = nc_fp4_pair((w0 >> 16) & 0xFFu), f3 = nc_fp4_pair(w0 >> 24);
++        const float2 h0 = nc_fp4_pair(w1 & 0xFFu), h1 = nc_fp4_pair((w1 >> 8) & 0xFFu);
++        const float2 h2 = nc_fp4_pair((w1 >> 16) & 0xFFu), h3 = nc_fp4_pair(w1 >> 24);
++#pragma unroll
++        for (int r = 0; r < RN; ++r) {
++          const uint4 xv = __ldg(act_u4 + static_cast<uint64_t>(r) * k_u4 + k0_u4 + j);
++          const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++          float a0 = g0[r];
++          a0 = fmaf(xa.x, f0.x, a0); a0 = fmaf(xa.y, f0.y, a0); a0 = fmaf(xa.z, f1.x, a0); a0 = fmaf(xa.w, f1.y, a0);
++          a0 = fmaf(xb.x, f2.x, a0); a0 = fmaf(xb.y, f2.y, a0); a0 = fmaf(xb.z, f3.x, a0); a0 = fmaf(xb.w, f3.y, a0);
++          g0[r] = a0;
++          float a1 = g1[r];
++          a1 = fmaf(xa.x, h0.x, a1); a1 = fmaf(xa.y, h0.y, a1); a1 = fmaf(xa.z, h1.x, a1); a1 = fmaf(xa.w, h1.y, a1);
++          a1 = fmaf(xb.x, h2.x, a1); a1 = fmaf(xb.y, h2.y, a1); a1 = fmaf(xb.z, h3.x, a1); a1 = fmaf(xb.w, h3.y, a1);
++          g1[r] = a1;
++        }
++      }
+ #pragma unroll
+       for (int r = 0; r < RN; ++r) {
+-        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xp[r] + k0 + j * 8u));
+-        const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
+-        float a0 = g0[r];
+-        a0 = fmaf(xa.x, f0.x, a0); a0 = fmaf(xa.y, f0.y, a0); a0 = fmaf(xa.z, f1.x, a0); a0 = fmaf(xa.w, f1.y, a0);
+-        a0 = fmaf(xb.x, f2.x, a0); a0 = fmaf(xb.y, f2.y, a0); a0 = fmaf(xb.z, f3.x, a0); a0 = fmaf(xb.w, f3.y, a0);
+-        g0[r] = a0;
+-        float a1 = g1[r];
+-        a1 = fmaf(xa.x, h0.x, a1); a1 = fmaf(xa.y, h0.y, a1); a1 = fmaf(xa.z, h1.x, a1); a1 = fmaf(xa.w, h1.y, a1);
+-        a1 = fmaf(xb.x, h2.x, a1); a1 = fmaf(xb.y, h2.y, a1); a1 = fmaf(xb.z, h3.x, a1); a1 = fmaf(xb.w, h3.y, a1);
+-        g1[r] = a1;
++        acc0[r] = fmaf(g0[r], sc0, acc0[r]);
++        acc1[r] = fmaf(g1[r], sc1, acc1[r]);
+       }
+-    }
++    } else {
+ #pragma unroll
+-    for (int r = 0; r < RN; ++r) {
+-      acc0[r] = fmaf(g0[r], sc0, acc0[r]);
+-      acc1[r] = fmaf(g1[r], sc1, acc1[r]);
++      for (int r = 0; r < RN; ++r) {
++        const uint4* xr = act_u4 + static_cast<uint64_t>(r) * k_u4 + k0_u4;
++        float g0 = 0.0f, g1 = 0.0f;
++        { const uint4 xv = __ldg(xr + 0); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++          g0 = nc_fp4_dot8(q0.x, xa, xb, g0); g1 = nc_fp4_dot8(q1.x, xa, xb, g1); }
++        { const uint4 xv = __ldg(xr + 1); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++          g0 = nc_fp4_dot8(q0.y, xa, xb, g0); g1 = nc_fp4_dot8(q1.y, xa, xb, g1); }
++        { const uint4 xv = __ldg(xr + 2); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++          g0 = nc_fp4_dot8(q0.z, xa, xb, g0); g1 = nc_fp4_dot8(q1.z, xa, xb, g1); }
++        { const uint4 xv = __ldg(xr + 3); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++          g0 = nc_fp4_dot8(q0.w, xa, xb, g0); g1 = nc_fp4_dot8(q1.w, xa, xb, g1); }
++        acc0[r] = fmaf(g0, sc0, acc0[r]);
++        acc1[r] = fmaf(g1, sc1, acc1[r]);
++      }
+     }
+   }
+ #pragma unroll
+@@ -486,21 +584,86 @@ __device__ __forceinline__ void nc_xp_w2_rp4_impl(
+       if constexpr (MAX_M > 0u) break;
+       __syncthreads();
+     } else if (live0) {
+-      if (rn == 2u) {
+-        const __nv_bfloat16* xp[2] = { act + static_cast<uint64_t>(first + r0) * a.K, act + static_cast<uint64_t>(first + r0 + 1u) * a.K };
+-        nc_w2_rp4_2row_run<2>(xp, wp0, ws0, wp1, ws1, xout, groups, a.N, first + r0, n0, has1, lane);
+-      } else if (rn == 3u) {
+-        const __nv_bfloat16* xp[3] = { act + static_cast<uint64_t>(first + r0) * a.K, act + static_cast<uint64_t>(first + r0 + 1u) * a.K, act + static_cast<uint64_t>(first + r0 + 2u) * a.K };
+-        nc_w2_rp4_2row_run<3>(xp, wp0, ws0, wp1, ws1, xout, groups, a.N, first + r0, n0, has1, lane);
+-      } else {
+-        const __nv_bfloat16* xp[4] = { act + static_cast<uint64_t>(first + r0) * a.K, act + static_cast<uint64_t>(first + r0 + 1u) * a.K, act + static_cast<uint64_t>(first + r0 + 2u) * a.K, act + static_cast<uint64_t>(first + r0 + 3u) * a.K };
+-        nc_w2_rp4_2row_run<4>(xp, wp0, ws0, wp1, ws1, xout, groups, a.N, first + r0, n0, has1, lane);
+-      }
++      const __nv_bfloat16* ab = act + static_cast<uint64_t>(first + r0) * a.K;
++      if (rn == 2u) nc_w2_rp4_2row_run<2>(ab, a.K, wp0, ws0, wp1, ws1, xout, groups, a.N, first + r0, n0, has1, lane);
++      else if (rn == 3u) nc_w2_rp4_2row_run<3>(ab, a.K, wp0, ws0, wp1, ws1, xout, groups, a.N, first + r0, n0, has1, lane);
++      else nc_w2_rp4_2row_run<4>(ab, a.K, wp0, ws0, wp1, ws1, xout, groups, a.N, first + r0, n0, has1, lane);
+     }
+     if constexpr (MAX_M > 0u) break;
+   }
+ }
+ 
++// Hot-expert MXFP4 w2 for count >= 5: 8 tokens per single weight pass (low-reg, 0-spill, 0-ULP exact!).
++extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_rp8_gt4(
++    const __nv_bfloat16* __restrict__ act, const ExpertPtrs* __restrict__ table,
++    const uint32_t* __restrict__ slots, const uint32_t* __restrict__ nslots,
++    const uint32_t* __restrict__ pairs, __nv_bfloat16* __restrict__ xout, XpArgs a) {
++  (void)pairs;
++  if (blockIdx.y >= nslots[0]) return;
++  const uint32_t count = slots[3u * blockIdx.y + 2u];
++  if (count <= 4u) return;
++  const uint32_t tid = threadIdx.x;
++  const uint32_t sg = tid >> 5;
++  const uint32_t lane = tid & 31u;
++  const uint32_t n0 = (blockIdx.x * 4u + sg) * 2u;
++  const uint32_t n1 = n0 + 1u;
++  if (n0 >= a.N) return;
++  const bool has1 = n1 < a.N;
++  const uint32_t e = slots[3u * blockIdx.y + 0u];
++  const uint32_t first = slots[3u * blockIdx.y + 1u];
++  const ExpertPtrs w = table[e];
++  const uint32_t rowb = a.K >> 1;
++  const uint32_t groups = a.K >> 5;
++  const uint8_t* wp0 = w.w2p + static_cast<uint64_t>(n0) * rowb;
++  const uint8_t* ws0 = w.w2s + static_cast<uint64_t>(n0) * groups;
++  const uint8_t* wp1 = w.w2p + static_cast<uint64_t>(has1 ? n1 : n0) * rowb;
++  const uint8_t* ws1 = w.w2s + static_cast<uint64_t>(has1 ? n1 : n0) * groups;
++  const uint32_t k_u4 = a.K >> 3;
++
++  for (uint32_t r0 = 0; r0 < count; r0 += 8u) {
++    const uint32_t rem = count - r0;
++    const uint32_t rn = rem < 8u ? rem : 8u;
++    const uint4* act_u4 = reinterpret_cast<const uint4*>(act + static_cast<uint64_t>(first + r0) * a.K);
++    float acc0[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++    float acc1[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++    for (uint32_t g = lane; g < groups; g += 32u) {
++      const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(wp0 + g * 16u));
++      const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(wp1 + g * 16u));
++      const float sc0 = nc_e8m0_fp4(__ldg(ws0 + g));
++      const float sc1 = nc_e8m0_fp4(__ldg(ws1 + g));
++      const uint4* ag = act_u4 + (g << 2);
++#pragma unroll
++      for (int r = 0; r < 8; ++r) {
++        if (static_cast<uint32_t>(r) < rn) {
++          const uint4* xr = ag + static_cast<uint32_t>(r) * k_u4;
++          float g0 = 0.0f, g1 = 0.0f;
++          { const uint4 xv = __ldg(xr + 0); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++            g0 = nc_fp4_dot8(q0.x, xa, xb, g0); g1 = nc_fp4_dot8(q1.x, xa, xb, g1); }
++          { const uint4 xv = __ldg(xr + 1); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++            g0 = nc_fp4_dot8(q0.y, xa, xb, g0); g1 = nc_fp4_dot8(q1.y, xa, xb, g1); }
++          { const uint4 xv = __ldg(xr + 2); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++            g0 = nc_fp4_dot8(q0.z, xa, xb, g0); g1 = nc_fp4_dot8(q1.z, xa, xb, g1); }
++          { const uint4 xv = __ldg(xr + 3); const float4 xa = nc_bf16x4(make_uint2(xv.x, xv.y)), xb = nc_bf16x4(make_uint2(xv.z, xv.w));
++            g0 = nc_fp4_dot8(q0.w, xa, xb, g0); g1 = nc_fp4_dot8(q1.w, xa, xb, g1); }
++          acc0[r] = fmaf(g0, sc0, acc0[r]);
++          acc1[r] = fmaf(g1, sc1, acc1[r]);
++        }
++      }
++    }
++#pragma unroll
++    for (int r = 0; r < 8; ++r) {
++      if (static_cast<uint32_t>(r) < rn) {
++        const float v0 = nc_warp_sum(acc0[r]), v1 = nc_warp_sum(acc1[r]);
++        if (lane == 0u) {
++          const uint64_t base = static_cast<uint64_t>(first + r0 + static_cast<uint32_t>(r)) * a.N;
++          xout[base + n0] = __float2bfloat16(v0);
++          if (has1) xout[base + n1] = __float2bfloat16(v1);
++        }
++      }
++    }
++  }
++}
++
+ extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_rp4(
+     const __nv_bfloat16* __restrict__ act, const ExpertPtrs* __restrict__ table,
+     const uint32_t* __restrict__ slots, const uint32_t* __restrict__ nslots,
 diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
-index 916dfe88..61c8110a 100644
+index 916dfe88..16eb5ee0 100644
 --- a/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
 +++ b/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
 @@ -173,22 +173,20 @@ __device__ __forceinline__ void nc_lbf11_gemv_1rw_impl(
@@ -478,7 +813,24 @@ index 916dfe88..61c8110a 100644
          const float4 x0 = nc_bf16x4(make_uint2(xv.x, xv.y));
          const float4 x1 = nc_bf16x4(make_uint2(xv.z, xv.w));
          acc[r] = nc_lbf11_dot8_f(x0, x1, w, acc[r]);
-@@ -275,27 +273,46 @@ __device__ __forceinline__ void nc_lbf11_gd_impl(
+@@ -247,6 +245,16 @@ extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gemv_f32_r8(
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, float* __restrict__ Y,
+     DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<float, 8>(X, sm, bp, eo, esc, Y, a, e_base); }
+ 
++extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gemv_bf16_r16(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
++    DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<__nv_bfloat16, 16>(X, sm, bp, eo, esc, Y, a, e_base); }
++
++extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gemv_f32_r16(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, float* __restrict__ Y,
++    DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<float, 16>(X, sm, bp, eo, esc, Y, a, e_base); }
++
+ // Fused bit-exact LBF11 router gate (F32) + latent down_proj (BF16) in 1 launch (2 rows/warp = 8 rows/block).
+ __device__ __forceinline__ void nc_lbf11_gd_store(
+     float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down, GateDownArgs a, uint32_t rr, uint32_t n, float v) {
+@@ -275,27 +283,46 @@ __device__ __forceinline__ void nc_lbf11_gd_impl(
    const uint32_t G = a.K >> 8;
    const uint64_t b0_base = static_cast<uint64_t>(n0) * G;
    const uint64_t b1_base = static_cast<uint64_t>(h1 ? (n0 + 1u) : n0) * G;
@@ -540,8 +892,56 @@ index 916dfe88..61c8110a 100644
        }
      }
  #pragma unroll
+@@ -320,6 +347,47 @@ __device__ __forceinline__ void nc_lbf11_gd_impl(
+ NC_LBF11_GD_DEF(nc_lbf11_gate_down_r1, 1) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r2, 2) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r3, 3)
+ NC_LBF11_GD_DEF(nc_lbf11_gate_down_r4, 4) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r5, 5) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r8, 8)
+ 
++extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gate_down_r16(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
++    float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
++    GateDownArgs a, uint32_t e_base) {
++  const uint32_t tid = threadIdx.x;
++  const uint32_t sg = tid >> 5;
++  const uint32_t lane = tid & 31u;
++  const uint32_t lane_mask = (1u << lane) - 1u;
++  const uint32_t total_N = a.N_gate + a.N_down;
++  const uint32_t n = blockIdx.x * 4u + sg;
++  if (n >= total_N) return;
++  const uint32_t G = a.K >> 8;
++  const uint64_t b_base = static_cast<uint64_t>(n) * G;
++  const uint4* xp_base = reinterpret_cast<const uint4*>(X);
++  const uint64_t k_u4 = static_cast<uint64_t>(a.K) >> 3;
++  for (uint32_t r0 = 0; r0 < a.rows; r0 += 16u) {
++    float acc[16];
++#pragma unroll
++    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
++    for (uint32_t g = 0u; g < G; ++g) {
++      float w[8];
++      nc_lbf11_decode8(sm, bp, eo, esc, b_base + g, lane, lane_mask, e_base, w);
++      const uint32_t col = g * 32u + lane;
++#pragma unroll
++      for (int r = 0; r < 16; ++r) {
++        const uint32_t rr = (r0 + static_cast<uint32_t>(r) < a.rows) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
++        const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * k_u4 + col);
++        acc[r] = nc_lbf11_dot8_f(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
++      }
++    }
++#pragma unroll
++    for (int r = 0; r < 16; ++r) {
++      const float v = nc_warp_sum(acc[r]);
++      if (lane == 0u && r0 + static_cast<uint32_t>(r) < a.rows) {
++        nc_lbf11_gd_store(Y_gate, Y_down, a, r0 + static_cast<uint32_t>(r), n, v);
++      }
++    }
++  }
++}
++
+ // Exact fused LBF11 LM-head + argmax (r=1, K <= 4096) with optional ASCII_32K draft-to-vocab LUT.
+ struct ArgmaxPartOut {
+   float val;
 diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
-index 4ccd1605..264384ae 100644
+index 4ccd1605..a2dba2f5 100644
 --- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
 +++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
 @@ -78,34 +78,53 @@ __device__ __forceinline__ void nc_lbf11_sk_gemv_impl(
@@ -549,7 +949,7 @@ index 4ccd1605..264384ae 100644
  
    const uint32_t lane_mask = (1u << lane) - 1u;
 +  const uint4* xp_base = reinterpret_cast<const uint4*>(X);
-+  const uint64_t x_stride_u4 = static_cast<uint64_t>(a.x_stride) >> 3;
++  const uint32_t x_stride_u4 = a.x_stride >> 3;
 +
    for (uint32_t r0 = 0u; r0 < a.rows; r0 += static_cast<uint32_t>(RB)) {
      const uint32_t rem = a.rows - r0;
@@ -588,11 +988,12 @@ index 4ccd1605..264384ae 100644
 +      for (uint32_t g = g0; g < g1; ++g) {
 +        float w[8];
 +        nc_lbf11_sk_dec8_f(sm, bp, esc_off, esc, b_base + g, lane, lane_mask, e_base, w);
-+        const uint32_t col = g * 32u + lane;
-+#pragma unroll
-+        for (int r = 0; r < RB; ++r) {
++        const uint4* xg = xp_base + (g * 32u + lane);
+ #pragma unroll
+         for (int r = 0; r < RB; ++r) {
+-          const uint4 xv = __ldg(xp[r] + koff);
 +          const uint32_t rr = (static_cast<uint32_t>(r) < rn) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
-+          const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * x_stride_u4 + col);
++          const uint4 xv = __ldg(xg + rr * x_stride_u4);
 +          acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
 +        }
 +      }
@@ -606,19 +1007,33 @@ index 4ccd1605..264384ae 100644
 +      for (uint32_t g = g0; g < g1; ++g) {
 +        float w[8];
 +        nc_lbf11_sk_dec8_f(sm, bp, esc_off, esc, b_base + g, lane, lane_mask, e_base, w);
- #pragma unroll
-         for (int r = 0; r < RB; ++r) {
--          const uint4 xv = __ldg(xp[r] + koff);
++#pragma unroll
++        for (int r = 0; r < RB; ++r) {
 +          const uint4 xv = __ldg(xp[r] + g * 32u + lane);
            acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
          }
        }
+@@ -134,11 +153,11 @@ __device__ __forceinline__ void nc_lbf11_sk_gemv_impl(
+       DenseArgs a, uint32_t e_base) { nc_lbf11_sk_gemv_impl<__nv_bfloat16, RB, SK>(X, sm, bp, eo, esc, Y, a, e_base); }
+ 
+ NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r1, 2, 1) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r2, 2, 2) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r3, 2, 3)
+-NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r4, 2, 4) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r5, 2, 5) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r8, 2, 8)
++NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r4, 2, 4) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r5, 2, 5) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r8, 2, 8) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r16, 2, 16)
+ NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r1, 3, 1) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r2, 3, 2) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r3, 3, 3)
+-NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r4, 3, 4) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r5, 3, 5) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r8, 3, 8)
++NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r4, 3, 4) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r5, 3, 5) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r8, 3, 8) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r16, 3, 16)
+ NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r1, 4, 1) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r2, 4, 2) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r3, 4, 3)
+-NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r4, 4, 4) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r5, 4, 5) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r8, 4, 8)
++NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r4, 4, 4) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r5, 4, 5) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r8, 4, 8) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r16, 4, 16)
+ 
+ // 2. INTRA-BLOCK SPLIT-K=4 FUSED GATE[512] + DOWN_PROJ[768] (1280 blocks x 128 th = 8x parallelism!).
+ template <int RB>
 @@ -161,15 +180,12 @@ __device__ __forceinline__ void nc_lbf11_sk4_gd_impl(
    const uint32_t g1 = (G * (sg + 1u)) >> 2;
    const uint64_t b_base = static_cast<uint64_t>(n) * G;
  
 +  const uint4* xp_base = reinterpret_cast<const uint4*>(X);
-+  const uint64_t k_u4 = static_cast<uint64_t>(a.K) >> 3;
++  const uint32_t k_u4 = a.K >> 3;
 +
    for (uint32_t r0 = 0u; r0 < a.rows; r0 += static_cast<uint32_t>(RB)) {
      const uint32_t rem = a.rows - r0;
@@ -636,46 +1051,525 @@ index 4ccd1605..264384ae 100644
      for (uint32_t g = g0; g < g1; ++g) {
        float w[8];
        nc_lbf11_sk_dec8_f(sm, bp, eo, esc, b_base + g, lane, lane_mask, e_base, w);
-+      const uint32_t col = g * 32u + lane;
++      const uint4* xg = xp_base + (g * 32u + lane);
  #pragma unroll
        for (int r = 0; r < RB; ++r) {
 -        const uint4 xv = __ldg(xp[r] + g * 32u + lane);
 +        const uint32_t rr = (static_cast<uint32_t>(r) < rn) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
-+        const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * k_u4 + col);
++        const uint4 xv = __ldg(xg + rr * k_u4);
          acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
        }
      }
-@@ -509,13 +527,12 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+@@ -207,7 +225,7 @@ __device__ __forceinline__ void nc_lbf11_sk4_gd_impl(
+       GateDownArgs a, uint32_t e_base) { nc_lbf11_sk4_gd_impl<RB>(X, sm, bp, eo, esc, Y_gate, Y_down, a, e_base); }
+ 
+ NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r1, 1) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r2, 2) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r3, 3)
+-NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r4, 4) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r5, 5) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r8, 8)
++NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r4, 4) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r5, 5) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r8, 8) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r16, 16)
+ 
+ __device__ __forceinline__ uint32_t nc_swiz256(uint32_t row, uint32_t c8) {
+   return (row << 5) | (c8 ^ (row & 7u));
+@@ -509,15 +527,14 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
    for (uint32_t r0 = 0u; r0 < a.rows; r0 += static_cast<uint32_t>(RB)) {
      const uint32_t rem = a.rows - r0;
      const uint32_t rn = (rem < static_cast<uint32_t>(RB)) ? rem : static_cast<uint32_t>(RB);
 -    const uint4* xp[RB];
-+    const uint64_t x_stride_u4 = static_cast<uint64_t>(a.x_stride) >> 3;
+-    float bv[RB];
+-    uint32_t bi[RB];
++    const uint32_t x_stride_u4 = a.x_stride >> 3;
 +    const uint4* xp_base = reinterpret_cast<const uint4*>(X);
-     float bv[RB];
-     uint32_t bi[RB];
++    if (lane == 0u) {
  #pragma unroll
-     for (int r = 0; r < RB; ++r) {
+-    for (int r = 0; r < RB; ++r) {
 -      const uint32_t rr = (static_cast<uint32_t>(r) < rn) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
 -      xp[r] = reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(rr) * a.x_stride);
-       bv[r] = -INFINITY;
-       bi[r] = 0xFFFFFFFFu;
+-      bv[r] = -INFINITY;
+-      bi[r] = 0xFFFFFFFFu;
++      for (int r = 0; r < RB; ++r) {
++        s_bv[sg][r] = -INFINITY;
++        s_bi[sg][r] = 0xFFFFFFFFu;
++      }
      }
+ 
+     for (uint32_t n = row_beg + sg; n < row_end; n += 4u) {
 @@ -528,9 +545,11 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
        for (uint32_t g = 0u; g < G; ++g) {
          float w[8];
          nc_lbf11_sk_dec8_f(sm, bp, esc_off, esc, b_base + g, lane, lane_mask, e_base, w);
-+        const uint32_t col = g * 32u + lane;
++        const uint4* xg = xp_base + (g * 32u + lane);
  #pragma unroll
          for (int r = 0; r < RB; ++r) {
 -          const uint4 xv = __ldg(xp[r] + g * 32u + lane);
 +          const uint32_t rr = (static_cast<uint32_t>(r) < rn) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
-+          const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * x_stride_u4 + col);
++          const uint4 xv = __ldg(xg + rr * x_stride_u4);
            acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
          }
        }
+@@ -538,14 +557,10 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+ #pragma unroll
+       for (int r = 0; r < RB; ++r) {
+         const float v = nc_warp_sum(acc[r]);
+-        if (lane == 0u && nc_sk_better(v, id, bv[r], bi[r])) { bv[r] = v; bi[r] = id; }
++        if (lane == 0u && nc_sk_better(v, id, s_bv[sg][r], s_bi[sg][r])) { s_bv[sg][r] = v; s_bi[sg][r] = id; }
+       }
+     }
+ 
+-    if (lane == 0u) {
+-#pragma unroll
+-      for (int r = 0; r < RB; ++r) { s_bv[sg][r] = bv[r]; s_bi[sg][r] = bi[r]; }
+-    }
+     __syncthreads();
+     if (tid < rn) {
+       float rv = s_bv[0][tid];
+@@ -569,4 +584,4 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+     nc_lbf11_lmhead_reg_impl<RB>(X, sm, bp, eo, esc, lut, parts, a, e_base, row_off, part_off, total_parts); }
+ 
+ NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r2, 2) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r3, 3) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r4, 4)
+-NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r5, 5) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r8, 8)
++NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r5, 5) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r8, 8) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r16, 16)
+diff --git a/zig/kernels/cuda/nemochonk/nc_route.cu b/zig/kernels/cuda/nemochonk/nc_route.cu
+index 587d02d6..c5dc803a 100644
+--- a/zig/kernels/cuda/nemochonk/nc_route.cu
++++ b/zig/kernels/cuda/nemochonk/nc_route.cu
+@@ -160,6 +160,174 @@ extern "C" __global__ void __launch_bounds__(128) nc_argmax_f32_join(
+   }
+ }
+ 
++// GPU-side exact Gumbel-max sampler matching lanes.gpu_full.sample bit-for-bit (top_k=0, top_p>=1, unmasked).
++struct SampleRow {
++  uint64_t key_base;
++  float inv_t;
++  float min_log;
++  uint32_t is_greedy;
++  uint32_t pad;
++};
++
++struct SamplePartOut {
++  float score;
++  uint32_t key;
++  uint32_t id;
++  uint32_t pad;
++};
++
++__device__ __forceinline__ uint32_t nc_sample_key(float v) {
++  const uint32_t b = __float_as_uint(v);
++  return (b & 0x80000000u) ? (~b) : (b | 0x80000000u);
++}
++
++__device__ __forceinline__ bool nc_sample_beats(float s, uint32_t k, uint32_t i, float bs, uint32_t bk, uint32_t bi) {
++  return (s > bs) || (s == bs && (k > bk || (k == bk && i < bi)));
++}
++
++extern "C" __global__ void __launch_bounds__(256) nc_sample_max_part(
++    const float* __restrict__ logits,
++    const SampleRow* __restrict__ srows,
++    float* __restrict__ parts,
++    uint32_t V) {
++  __shared__ float sg_max[8];
++  const uint32_t p = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
++  const uint32_t sg = t >> 5, lane = t & 31u;
++  const SampleRow sr = srows[r];
++  if (sr.is_greedy != 0u) {
++    if (t == 0u) parts[static_cast<uint64_t>(r) * 128u + p] = 0.0f;
++    return;
++  }
++  const uint32_t chunk = (V + 127u) / 128u;
++  const uint32_t lo = p * chunk;
++  const uint32_t hi = (lo + chunk < V) ? (lo + chunk) : V;
++  const float* row = logits + static_cast<uint64_t>(r) * V;
++  float mv = -INFINITY;
++  for (uint32_t i = lo + t; i < hi; i += 256u) {
++    mv = fmaxf(mv, __ldg(row + i) * sr.inv_t);
++  }
++  mv = nc_warp_max(mv);
++  if (lane == 0u) sg_max[sg] = mv;
++  __syncthreads();
++  if (t == 0u) {
++    float v = -INFINITY;
++#pragma unroll
++    for (uint32_t g = 0u; g < 8u; ++g) v = fmaxf(v, sg_max[g]);
++    parts[static_cast<uint64_t>(r) * 128u + p] = v;
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(128) nc_sample_max_join(
++    const float* __restrict__ parts,
++    float* __restrict__ row_max) {
++  __shared__ float sg_max[4];
++  const uint32_t r = blockIdx.x, t = threadIdx.x;
++  const uint32_t sg = t >> 5, lane = t & 31u;
++  float mv = nc_warp_max(parts[static_cast<uint64_t>(r) * 128u + t]);
++  if (lane == 0u) sg_max[sg] = mv;
++  __syncthreads();
++  if (t == 0u) {
++    float v = -INFINITY;
++#pragma unroll
++    for (uint32_t g = 0u; g < 4u; ++g) v = fmaxf(v, sg_max[g]);
++    row_max[r] = v;
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(256) nc_sample_gumbel_part(
++    const float* __restrict__ logits,
++    const SampleRow* __restrict__ srows,
++    const float* __restrict__ row_max,
++    SamplePartOut* __restrict__ parts,
++    uint32_t V) {
++  __shared__ float sg_s[8];
++  __shared__ uint32_t sg_k[8], sg_i[8];
++  const uint32_t p = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
++  const uint32_t sg = t >> 5, lane = t & 31u;
++  const SampleRow sr = srows[r];
++  const uint32_t chunk = (V + 127u) / 128u;
++  const uint32_t lo_i = p * chunk;
++  const uint32_t hi_i = (lo_i + chunk < V) ? (lo_i + chunk) : V;
++  const float* row = logits + static_cast<uint64_t>(r) * V;
++
++  float bs = -INFINITY;
++  uint32_t bk = 0u, bi = 0xFFFFFFFFu;
++  if (sr.is_greedy != 0u) {
++    for (uint32_t i = lo_i + t; i < hi_i; i += 256u) {
++      const float v = __ldg(row + i);
++      if (v > bs || (v == bs && i < bi)) { bs = v; bi = i; }
++    }
++  } else {
++    const float m = row_max[r];
++    const float lo_v = fmaxf(m + sr.min_log, m - 24.0f);
++    const float below_one = __uint_as_float(0x3F7FFFFFu);
++    for (uint32_t i = lo_i + t; i < hi_i; i += 256u) {
++      const float v = __ldg(row + i) * sr.inv_t;
++      if (!(v >= lo_v)) continue;
++      const uint32_t k = nc_sample_key(v);
++      uint64_t x = sr.key_base ^ static_cast<uint64_t>(i);
++      x ^= x >> 30;
++      x *= 0xBF58476D1CE4E5B9ULL;
++      x ^= x >> 27;
++      x *= 0x94D049BB133111EBULL;
++      x ^= x >> 31;
++      const float u_raw = (static_cast<float>(static_cast<uint32_t>(x >> 40)) + 0.5f) * (1.0f / 16777216.0f);
++      const float u = fminf(u_raw, below_one);
++      const float sc = v - logf(-logf(u));
++      if (nc_sample_beats(sc, k, i, bs, bk, bi)) { bs = sc; bk = k; bi = i; }
++    }
++  }
++#pragma unroll
++  for (int off = 16; off > 0; off >>= 1) {
++    const float os = __shfl_down_sync(0xFFFFFFFFu, bs, off);
++    const uint32_t ok = __shfl_down_sync(0xFFFFFFFFu, bk, off);
++    const uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
++    if (nc_sample_beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
++  }
++  if (lane == 0u) { sg_s[sg] = bs; sg_k[sg] = bk; sg_i[sg] = bi; }
++  __syncthreads();
++  if (t == 0u) {
++    float rs = -INFINITY;
++    uint32_t rk = 0u, ri = 0xFFFFFFFFu;
++#pragma unroll
++    for (uint32_t g = 0u; g < 8u; ++g) {
++      if (nc_sample_beats(sg_s[g], sg_k[g], sg_i[g], rs, rk, ri)) { rs = sg_s[g]; rk = sg_k[g]; ri = sg_i[g]; }
++    }
++    parts[static_cast<uint64_t>(r) * 128u + p] = { rs, rk, ri, 0u };
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(128) nc_sample_gumbel_join(
++    const SamplePartOut* __restrict__ parts,
++    uint32_t* __restrict__ out,
++    uint32_t V) {
++  __shared__ float sg_s[4];
++  __shared__ uint32_t sg_k[4], sg_i[4];
++  const uint32_t r = blockIdx.x, t = threadIdx.x;
++  const uint32_t sg = t >> 5, lane = t & 31u;
++  const SamplePartOut pr = parts[static_cast<uint64_t>(r) * 128u + t];
++  float bs = pr.score;
++  uint32_t bk = pr.key, bi = pr.id;
++#pragma unroll
++  for (int off = 16; off > 0; off >>= 1) {
++    const float os = __shfl_down_sync(0xFFFFFFFFu, bs, off);
++    const uint32_t ok = __shfl_down_sync(0xFFFFFFFFu, bk, off);
++    const uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
++    if (nc_sample_beats(os, ok, oi, bs, bk, bi)) { bs = os; bk = ok; bi = oi; }
++  }
++  if (lane == 0u) { sg_s[sg] = bs; sg_k[sg] = bk; sg_i[sg] = bi; }
++  __syncthreads();
++  if (t == 0u) {
++    float rs = -INFINITY;
++    uint32_t rk = 0u, ri = 0xFFFFFFFFu;
++#pragma unroll
++    for (uint32_t g = 0u; g < 4u; ++g) {
++      if (nc_sample_beats(sg_s[g], sg_k[g], sg_i[g], rs, rk, ri)) { rs = sg_s[g]; rk = sg_k[g]; ri = sg_i[g]; }
++    }
++    out[r] = (ri < V) ? ri : (V - 1u);
++  }
++}
++
+ // Fused MTP input prep: embed(ids) + rms_norm(e, norm_e) + rms_norm(h, norm_h) -> concat [e_n, h_n]. Grid: (rows, 1
+ extern "C" __global__ void __launch_bounds__(256) nc_mtp_prep(
+     const uint32_t* __restrict__ ids,
+diff --git a/zig/src/families/nemochonk/cuda/backend.zig b/zig/src/families/nemochonk/cuda/backend.zig
+index 21484346..a981ccd7 100644
+--- a/zig/src/families/nemochonk/cuda/backend.zig
++++ b/zig/src/families/nemochonk/cuda/backend.zig
+@@ -366,6 +366,23 @@ pub const CudaBackend = struct {
+         return m.answer(try m.draw(s, m.logits(slot), m.slots[slot].last_argmax, pos, mask));
+     }
+ 
++    fn canGpuSample(sp: lanes.sampling.Sampling) bool {
++        return sp.top_k == 0 and (sp.top_p <= 0.0 or sp.top_p >= 1.0);
++    }
++
++    fn makeSampleRow(s: *const lanes.Stream, pos: u64) kernels.SampleRow {
++        if (s.sampling) |sp| if (sp.temperature > 0) {
++            const r = sp.gpuRule();
++            return .{
++                .key_base = lanes.sampling.keyBase(r.seed, @intCast(pos)),
++                .inv_t = r.inv_t,
++                .min_log = r.min_log,
++                .is_greedy = 0,
++            };
++        };
++        return .{ .key_base = 0, .inv_t = 1.0, .min_log = -std.math.inf(f32), .is_greedy = 1 };
++    }
++
+     fn queueOne(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, pos: u64) !u64 {
+         const m = self(ptr);
+         try m.ensureCtx();
+@@ -378,19 +395,27 @@ pub const CudaBackend = struct {
+         if (token >= m.model.c.vocab) return error.NemochonkTokenOutOfRange;
+ 
+         const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
++        const gpu_sample = !is_greedy and canGpuSample(s.sampling.?);
+         try m.scratch.load(&m.state, &.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token}, m.stream);
+-        try m.graphs.runTargetDecode1(m.model, m.k, &m.state, &m.scratch, m.stream, is_greedy, m.tapCtx());
++        try m.graphs.runTargetDecode1(m.model, m.k, &m.state, &m.scratch, m.stream, is_greedy, gpu_sample, m.tapCtx());
++        if (gpu_sample) {
++            const sr = m.scratch.h_sample_rows.slice(kernels.SampleRow)[0..1];
++            sr[0] = makeSampleRow(s, pos);
++            try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.sample_rows.ptr, sr.ptr, @sizeOf(kernels.SampleRow), m.stream.handle), "cuMemcpyHtoDAsync");
++            try m.k.sampleGumbelF32(m.stream, m.scratch.ref("logits"), m.scratch.ref("sample_rows"), m.scratch.ref("argmax_part"), m.scratch.ref("tokens"), 1, m.model.c.vocab);
++        }
+         const toks = try m.syncTokens(1);
+         if (m.taps) |*ts| try ts.recordOne(m.stream, slot, m.state.streams[slot].pos);
+         m.slots[slot].last_argmax = toks[0];
+-        if (!is_greedy) {
++        if (!is_greedy and !gpu_sample) {
+             try m.scratch.logits.download(0, std.mem.sliceAsBytes(m.logits(slot)));
+         }
+         if (m.use_mtp) {
+             try m.scratch.h_final.download(0, m.hLastBytes(slot));
+         }
+         m.state.advance(slot, 1, true, 1);
+-        return m.answer(try m.draw(s, if (!is_greedy) m.logits(slot) else null, toks[0], pos, &.{}));
++        if (is_greedy or gpu_sample) return m.answer(toks[0]);
++        return m.answer(try m.draw(s, m.logits(slot), toks[0], pos, &.{}));
+     }
+ 
+     fn read(ptr: *anyopaque, handle: u64) !u32 {
+@@ -408,6 +433,7 @@ pub const CudaBackend = struct {
+         var ids: [gpu_rows]u32 = undefined;
+         var total: usize = 0;
+         var any_needs_logits = false;
++        var all_gpu_sample = true;
+         const vocab = m.model.c.vocab;
+         const words = (vocab + 31) / 32;
+ 
+@@ -433,7 +459,10 @@ pub const CudaBackend = struct {
+ 
+             const is_greedy = (w.stream.sampling == null or w.stream.sampling.?.temperature <= 0);
+             if (!is_greedy or w.masks.len > 0) any_needs_logits = true;
++            if (w.masks.len > 0) all_gpu_sample = false;
++            if (!is_greedy and !canGpuSample(w.stream.sampling.?)) all_gpu_sample = false;
+         }
++        const use_gpu_sample = any_needs_logits and all_gpu_sample;
+         for (ids[0..total]) |id| if (id >= vocab) return error.NemochonkTokenOutOfRange;
+ 
+         if (is_tree) {
+@@ -441,14 +470,17 @@ pub const CudaBackend = struct {
+         } else {
+             try m.scratch.load(&m.state, segments[0..windows.len], ids[0..total], m.stream);
+         }
+-        if (windows.len == 1) {
+-            try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, m.tapCtx());
+-        } else {
+-            try forward.encodeTarget(m.model, m.k, &m.state, &m.scratch, m.stream, .{
+-                .logits_rows = @intCast(total),
+-                .argmax_only = !any_needs_logits,
+-                .taps = m.tapCtx(),
+-            });
++        try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, use_gpu_sample, m.tapCtx());
++        if (use_gpu_sample) {
++            const sr = m.scratch.h_sample_rows.slice(kernels.SampleRow)[0..total];
++            for (windows, segments[0..windows.len]) |w, segment| {
++                const rec = m.slots[segment.slot];
++                for (w.positions, 0..) |pos, r| {
++                    sr[rec.first + r] = makeSampleRow(w.stream, pos);
++                }
++            }
++            try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.sample_rows.ptr, sr.ptr, total * @sizeOf(kernels.SampleRow), m.stream.handle), "cuMemcpyHtoDAsync");
++            try m.k.sampleGumbelF32(m.stream, m.scratch.ref("logits"), m.scratch.ref("sample_rows"), m.scratch.ref("argmax_part"), m.scratch.ref("tokens"), @intCast(total), vocab);
+         }
+ 
+         // Keep verify h_final rows ON DEVICE (zero H2D/D2H roundtrip!) for MTP sync in `draft()`!
+@@ -476,7 +508,7 @@ pub const CudaBackend = struct {
+             for (o.sampled, 0..) |*sampled, r| {
+                 const row = rec.first + r;
+                 const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
+-                if (is_greedy and mask.len == 0) {
++                if (use_gpu_sample or (is_greedy and mask.len == 0)) {
+                     sampled.* = all_toks[row];
+                 } else {
+                     std.debug.assert(any_needs_logits);
+@@ -523,6 +555,136 @@ pub const CudaBackend = struct {
+         }
+         const H: usize = m.model.c.hidden;
+ 
++        // Batched multi-stream MTP drafting: 1 MTP + shortlist weight read per depth step + 1 final sync!
++        if (requests.len > 1 and requests.len <= 8 and m.model.head.draft_lm_head != null) {
++            const N = requests.len;
++            var slots_arr: [8]u32 = undefined;
++            var depths: [8]u32 = undefined;
++            var sync_lens: [8]u32 = undefined;
++            var mtp_starts: [8]u32 = undefined;
++            var last_idx: [8]u32 = undefined;
++            var total_sync: u32 = 0;
++            var max_depth: u32 = 0;
++            var can_batch = true;
++            var max_pos0: u32 = 0;
++            const h_sync_ids = m.scratch.h_mtp_sync_ids.slice(u32);
++            const h_mrows = m.scratch.h_mtp_mrows.slice(kernels.DsaRow);
++
++            for (requests, 0..) |r, ri| {
++                const slot = try m.find(r.stream);
++                const depth: u32 = @min(r.depth, 8);
++                slots_arr[ri] = slot;
++                depths[ri] = depth;
++                if (depth > max_depth) max_depth = depth;
++                if (r.rows == null) {
++                    const tok0: u32 = if (r.first) |f| switch (f) {
++                        .value => |v| v,
++                        .handle => |h| try read(ptr, h),
++                    } else if (r.follow.len > 0) r.follow[0] else return error.NemochonkDraftArgs;
++                    const ms: u32 = if (r.start > 0) @as(u32, @intCast(r.start)) - 1 else 0;
++                    if (total_sync + 1 > 16 or ms + 1 + depth > m.state.limits.max_ctx) {
++                        can_batch = false;
++                        break;
++                    }
++                    sync_lens[ri] = 1;
++                    mtp_starts[ri] = ms;
++                    h_sync_ids[total_sync] = tok0;
++                    h_mrows[total_sync] = .{ .slot = slot, .pos = ms };
++                    last_idx[ri] = total_sync;
++                    if (ms > max_pos0) max_pos0 = ms;
++                    total_sync += 1;
++                } else {
++                    const rows = r.rows.?;
++                    if (rows.len == 0 or rows.len != r.follow.len or rows.len > window) return error.NemochonkDraftArgs;
++                    const sr: u32 = @intCast(rows.len);
++                    const ms: u32 = @intCast(r.start);
++                    if (total_sync + sr > 16 or ms + sr + depth > m.state.limits.max_ctx) {
++                        can_batch = false;
++                        break;
++                    }
++                    sync_lens[ri] = sr;
++                    mtp_starts[ri] = ms;
++                    @memcpy(h_sync_ids[total_sync .. total_sync + sr], r.follow);
++                    for (0..sr) |j| {
++                        const p = ms + @as(u32, @intCast(j));
++                        h_mrows[total_sync + j] = .{ .slot = slot, .pos = p };
++                        if (p > max_pos0) max_pos0 = p;
++                    }
++                    last_idx[ri] = total_sync + sr - 1;
++                    total_sync += sr;
++                }
++            }
++            if (can_batch and total_sync > 0 and max_depth > 0) {
++                var off: usize = 0;
++                for (requests, 0..) |r, ri| {
++                    const slot = slots_arr[ri];
++                    if (r.rows == null) {
++                        try m.scratch.h_final.upload(off * H * 2, m.hLastBytes(slot));
++                        off += 1;
++                    } else {
++                        const rows = r.rows.?;
++                        const slot_base_ptr = try m.slot_verify_h.at(@as(usize, slot) * window * H * 2);
++                        for (rows, 0..) |row_idx, j| {
++                            if (row_idx >= window) return error.NemochonkDraftArgs;
++                            try m.scratch.h_final.copyFrom((off + j) * H * 2, slot_base_ptr + @as(usize, row_idx) * H * 2, H * 2, m.stream.handle);
++                        }
++                        off += rows.len;
++                    }
++                }
++                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_sync_ids.ptr, h_sync_ids.ptr, total_sync * 4, m.stream.handle), "cuMemcpyHtoDAsync");
++                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_mrows.ptr, h_mrows.ptr, total_sync * @sizeOf(kernels.DsaRow), m.stream.handle), "cuMemcpyHtoDAsync");
++                try forward.encodeMtpEx(m.model, m.k, &m.state, &m.scratch, m.stream, m.scratch.ref("mtp_sync_ids"), m.scratch.ref("h_final"), m.scratch.ref("mtp_mrows"), m.scratch.ref("mtp_h_out"), null, total_sync, max_pos0);
++
++                // Gather each stream's last MTP hidden row into contiguous `mtp_h_in[0..N]` and run 1 shortlist LM-head!
++                for (0..N) |ri| {
++                    try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(
++                        m.scratch.mtp_h_in.ptr + ri * H * 2,
++                        m.scratch.mtp_h_out.ptr + @as(usize, last_idx[ri]) * H * 2,
++                        H * 2,
++                        m.stream.handle,
++                    ), "cuMemcpyDtoDAsync");
++                }
++                const dh_full = m.model.head.draft_lm_head.?;
++                const dv: u32 = if (m.scratch.draft_vocab > 0 and m.scratch.draft_vocab <= dh_full.rows()) m.scratch.draft_vocab else dh_full.rows();
++                const dh = dh_full.sliceRows(0, dv);
++                const da_head = kernels.DenseArgs{ .K = @intCast(H), .N = dv, .rows = @intCast(N), .x_stride = @intCast(H), .y_stride = dv };
++                _ = try m.k.lmheadArgmaxMr(m.stream, m.scratch.ref("mtp_h_in"), dh, null, m.model.head.draft_lut, m.scratch.ref("argmax_part"), m.scratch.ref("tokens"), da_head);
++
++                var cur_h = m.scratch.ref("mtp_h_in");
++                var ping = true;
++                var step_i: u32 = 1;
++                while (step_i < max_depth) : (step_i += 1) {
++                    const out_h = if (ping) m.scratch.ref("mtp_h_pool") else m.scratch.ref("mtp_h_in");
++                    ping = !ping;
++                    const mr_base = @as(usize, step_i) * 16;
++                    var step_max_p: u32 = 0;
++                    for (0..N) |ri| {
++                        const p = @min(mtp_starts[ri] + sync_lens[ri] + (step_i - 1), m.state.limits.max_ctx - 1);
++                        h_mrows[mr_base + ri] = .{ .slot = slots_arr[ri], .pos = p };
++                        if (p > step_max_p) step_max_p = p;
++                    }
++                    try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_mrows.ptr, &h_mrows[mr_base], N * @sizeOf(kernels.DsaRow), m.stream.handle), "cuMemcpyHtoDAsync");
++                    const prev_toks = m.scratch.ref("tokens").at(@as(usize, step_i - 1) * N * 4);
++                    try forward.encodeMtpEx(m.model, m.k, &m.state, &m.scratch, m.stream, prev_toks, cur_h, m.scratch.ref("mtp_mrows"), out_h, null, @intCast(N), step_max_p);
++                    _ = try m.k.lmheadArgmaxMr(m.stream, out_h, dh, null, m.model.head.draft_lut, m.scratch.ref("argmax_part"), m.scratch.ref("tokens").at(@as(usize, step_i) * N * 4), da_head);
++                    cur_h = out_h;
++                }
++
++                const total_toks = @as(usize, max_depth) * N;
++                const h_toks = try m.syncTokens(total_toks);
++                for (0..N) |ri| {
++                    const rec = &m.slots[slots_arr[ri]];
++                    rec.mtp_pos = mtp_starts[ri] + sync_lens[ri];
++                    rec.held_count = depths[ri];
++                    rec.held_is_tree = false;
++                    for (0..depths[ri]) |d_i| {
++                        rec.held[d_i] = h_toks[d_i * N + ri];
++                    }
++                }
++                return;
++            }
++        }
++
+         for (requests) |r| {
+             const slot = try m.find(r.stream);
+             const rec = &m.slots[slot];
+diff --git a/zig/src/families/nemochonk/cuda/backend_helpers.zig b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+index 523626c9..1f523938 100644
+--- a/zig/src/families/nemochonk/cuda/backend_helpers.zig
++++ b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+@@ -107,6 +107,7 @@ pub fn modelFacts(streams: u32, logits_rows_max: u32, max_rows: usize, use_mtp:
+         f.speculate = true;
+         f.speculate_early = false;
+         f.plain_guard = true;
++        f.draft_streams = true;
+         f.drafts = 3;
+         f.mtp_step_ms = 1.50;
+         f.window_costs = &mtp_window_costs;
 diff --git a/zig/src/families/nemochonk/cuda/dflash2.zig b/zig/src/families/nemochonk/cuda/dflash2.zig
-index d2ef894a..489d788b 100644
+index d2ef894a..bc9b3e5e 100644
 --- a/zig/src/families/nemochonk/cuda/dflash2.zig
 +++ b/zig/src/families/nemochonk/cuda/dflash2.zig
 @@ -11,11 +11,13 @@ const st = @import("dflash2_state.zig");
@@ -697,17 +1591,17 @@ index d2ef894a..489d788b 100644
      .{ .width = 16, .ms = 64.92 },
  };
  
-+// Measured exact LBF11 + native MXFP4 target verify costs (ms) on DGX Spark GB10 (273 GB/s unified memory).
++// Measured exact LBF11 + native MXFP4 target verify costs (ms) on DGX Spark GB10 (273 GB/s unified memory, single-pass r16 + rp8_gt4).
 +const gb10_verify_window_costs = [_]lanes.config.Cost{
 +    .{ .width = 1, .ms = 34.50 },
 +    .{ .width = 2, .ms = 37.50 },
 +    .{ .width = 3, .ms = 40.30 },
 +    .{ .width = 4, .ms = 43.20 },
-+    .{ .width = 5, .ms = 46.50 },
-+    .{ .width = 6, .ms = 49.80 },
-+    .{ .width = 8, .ms = 56.00 },
-+    .{ .width = 12, .ms = 72.00 },
-+    .{ .width = 16, .ms = 86.00 },
++    .{ .width = 5, .ms = 46.20 },
++    .{ .width = 6, .ms = 49.20 },
++    .{ .width = 8, .ms = 55.00 },
++    .{ .width = 12, .ms = 63.00 },
++    .{ .width = 16, .ms = 72.00 },
 +};
 +
  const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.16 };
@@ -876,10 +1770,11 @@ index d2ef894a..489d788b 100644
          var it = self.lanes.valueIterator();
          while (it.next()) |lp| self.dropLane(lp.*);
          self.lanes.deinit(self.gpa);
-@@ -155,22 +272,24 @@ pub const Drafter = struct {
+@@ -155,22 +272,25 @@ pub const Drafter = struct {
          const depth = self.loaded.config.block - 1;
          return .{
              .fixed_block = true,
++            .batched = true,
 +            .limit_shared_drafts = true,
              .depth = depth,
              .step_ms = self.step_ms,
@@ -905,7 +1800,7 @@ index d2ef894a..489d788b 100644
          l.deinit();
          self.gpa.destroy(l);
      }
-@@ -331,6 +450,7 @@ pub const Drafter = struct {
+@@ -331,6 +451,7 @@ pub const Drafter = struct {
              .scratch = &self.scratch,
              .use_shortlist = self.use_shortlist,
              .shortlist_vocab = self.shortlist_vocab,
@@ -913,7 +1808,7 @@ index d2ef894a..489d788b 100644
              .tree_mode = self.tree_mode,
              .root_branch = if (multi) 1 else 8,
              .deep_branch = if (multi) 1 else 4,
-@@ -341,8 +461,62 @@ pub const Drafter = struct {
+@@ -341,8 +462,62 @@ pub const Drafter = struct {
          try dfwd.absorbRows(self.runCtx(), self.stream, l, taps, start, rows);
      }
  
@@ -978,8 +1873,185 @@ index d2ef894a..489d788b 100644
      }
  
      fn validateAbsorbItems(self: *Drafter, items: []const dr.Absorb) !void {
+@@ -365,6 +540,70 @@ pub const Drafter = struct {
+         const c = &self.loaded.config;
+         const row_bytes: usize = @as(usize, c.tapWidth()) * 2;
+         const keep_window: u64 = c.maxSpan() + c.block;
++
++        // Batched fast path for multi-stream decode/verify absorbs: 1 weight read across all streams!
++        if (items.len > 1 and items.len <= st.max_batch) {
++            var total_rows: u32 = 0;
++            var all_fit = true;
++            var slices: [st.max_batch]dfwd.AbsorbSlice = undefined;
++            var n_sl: usize = 0;
++            for (items) |it| {
++                const l = self.lanes.get(it.stream).?;
++                const f = it.features;
++                const n_rows: u32 = if (it.rows) |rs| @intCast(rs.len) else f.rows;
++                const end = it.start + n_rows;
++                if (l.end >= end and l.from <= it.start) continue;
++                if (it.rows == null and it.prompt) {
++                    all_fit = false;
++                    break;
++                }
++                if (total_rows + n_rows > st.absorb_rows) {
++                    all_fit = false;
++                    break;
++                }
++                total_rows += n_rows;
++            }
++            if (all_fit and total_rows > 0) {
++                var row_off: usize = 0;
++                for (items) |it| {
++                    const l = self.lanes.get(it.stream).?;
++                    const f = it.features;
++                    const n_rows: u32 = if (it.rows) |rs| @intCast(rs.len) else f.rows;
++                    const end = it.start + n_rows;
++                    if (l.end >= end and l.from <= it.start) continue;
++                    if (it.start > l.end or l.end == 0) l.from = it.start;
++                    if (it.rows) |rs| {
++                        for (rs, 0..) |r, j| {
++                            try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
++                                self.scratch.tap_gather.ptr + (row_off + j) * row_bytes,
++                                f.buffer + f.offset + @as(usize, r) * row_bytes,
++                                row_bytes,
++                                self.stream.handle,
++                            ), "cuMemcpyDtoDAsync");
++                        }
++                    } else {
++                        try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
++                            self.scratch.tap_gather.ptr + row_off * row_bytes,
++                            f.buffer + f.offset,
++                            @as(usize, n_rows) * row_bytes,
++                            self.stream.handle,
++                        ), "cuMemcpyDtoDAsync");
++                    }
++                    slices[n_sl] = .{ .lane = l, .start = it.start, .rows = n_rows };
++                    n_sl += 1;
++                    row_off += n_rows;
++                    l.end = end;
++                    l.held_len = 0;
++                    l.probs_valid = false;
++                    l.sampled = false;
++                }
++                if (n_sl > 0) {
++                    try dfwd.absorbBatch(self.runCtx(), self.stream, self.scratch.ref("tap_gather"), total_rows, slices[0..n_sl]);
++                }
++                return;
++            }
++        }
++
+         for (items) |it| {
+             const l = self.lanes.get(it.stream).?;
+             const f = it.features;
+@@ -425,13 +664,47 @@ pub const Drafter = struct {
+         l.held_len = @intCast(depth);
+     }
+ 
++    fn finishHoldBatch(self: *Drafter, lanes_arr: []*st.Lane, items: []const dr.Hold) !void {
++        const c = &self.loaded.config;
++        const n = c.block;
++        const slots = n - 1;
++        const S = items.len;
++        const h_seq = self.scratch.h_seq.slice(u32)[0 .. S * n];
++        const h_probs = self.scratch.h_probs.slice(f32)[0 .. S * slots];
++        const h_tp = self.scratch.h_tree_parents.slice(i32)[0 .. S * n];
++        try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(h_seq.ptr, self.scratch.seq.ptr, S * n * 4, self.stream.handle), "cuMemcpyDtoHAsync");
++        try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(h_probs.ptr, self.scratch.probs.ptr, S * slots * 4, self.stream.handle), "cuMemcpyDtoHAsync");
++        if (self.tree_mode) {
++            try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(h_tp.ptr, self.scratch.tree_parents.ptr, S * n * 4, self.stream.handle), "cuMemcpyDtoHAsync");
++        }
++        try self.stream.synchronize();
++        for (lanes_arr, items, 0..) |l, it, si| {
++            const cap: usize = @min(it.depth, slots);
++            const seq_s = h_seq[si * n ..][0..n];
++            const probs_s = h_probs[si * slots ..][0..slots];
++            const tp_s = h_tp[si * n ..][0..n];
++            var depth: usize = cap;
++            if (self.tree_mode) {
++                const raw_cnt: usize = @intCast(@max(0, tp_s[15]));
++                depth = @min(raw_cnt, cap);
++                @memcpy(l.parents[0..depth], tp_s[0..depth]);
++            } else {
++                for (0..depth) |i| l.parents[i] = @as(i32, @intCast(i)) - 1;
++            }
++            for (seq_s[1..][0..depth], l.held[0..depth]) |tok, *dst| {
++                if (tok >= c.vocab) return error.DraftNonfinite;
++                dst.* = tok;
++            }
++            l.sampled = if (it.sampling) |sp| sp.temperature > 0 else false;
++            @memcpy(l.probs[0..depth], probs_s[0..depth]);
++            l.probs_valid = true;
++            l.held_len = @intCast(depth);
++        }
++    }
++
+     fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
+         const self = cast(ptr);
+         if (items.len == 0) return;
+-        if (items.len > 1) {
+-            for (items) |it| try absorbFn(ptr, &.{it});
+-            return;
+-        }
+         try self.ensureCtx();
+         try self.validateAbsorbItems(items);
+         try self.encodeAbsorbItems(items);
+@@ -440,7 +713,25 @@ pub const Drafter = struct {
+ 
+     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
+         const self = cast(ptr);
++        if (items.len == 0) return;
+         try self.ensureCtx();
++        if (items.len > 1 and items.len <= st.max_batch) {
++            var block_items: [st.max_batch]dfwd.BlockItem = undefined;
++            var lanes_arr: [st.max_batch]*st.Lane = undefined;
++            for (items, 0..) |it, si| {
++                const l = self.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
++                try l.makeRings(self.d, &self.loaded.config);
++                if (it.depth == 0 or it.position == 0) return error.DraftDepth;
++                const anchor = it.position - 1;
++                if (l.end != anchor) return error.DraftContextGap;
++                const inv_t: f32 = if (it.sampling) |sp| (if (sp.temperature > 0) @floatCast(1.0 / @max(sp.temperature, 1e-6)) else 1.0) else 1.0;
++                lanes_arr[si] = l;
++                block_items[si] = .{ .lane = l, .pending = it.pending, .anchor = anchor, .inv_t = inv_t };
++            }
++            try dfwd.encodeBlockBatch(self.runCtx(), self.stream, block_items[0..items.len]);
++            try self.finishHoldBatch(lanes_arr[0..items.len], items);
++            return;
++        }
+         for (items) |it| {
+             const l = self.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
+             try l.makeRings(self.d, &self.loaded.config);
+@@ -474,6 +765,27 @@ pub const Drafter = struct {
+             try self.finishHold(l, it);
+             return;
+         }
++        if (holds.len > 1 and holds.len <= st.max_batch) {
++            if (absorbs.len > 0) {
++                try self.validateAbsorbItems(absorbs);
++                try self.encodeAbsorbItems(absorbs);
++            }
++            var block_items: [st.max_batch]dfwd.BlockItem = undefined;
++            var lanes_arr: [st.max_batch]*st.Lane = undefined;
++            for (holds, 0..) |it, si| {
++                const l = self.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
++                try l.makeRings(self.d, &self.loaded.config);
++                if (it.depth == 0 or it.position == 0) return error.DraftDepth;
++                const anchor = it.position - 1;
++                if (l.end != anchor) return error.DraftContextGap;
++                const inv_t: f32 = if (it.sampling) |sp| (if (sp.temperature > 0) @floatCast(1.0 / @max(sp.temperature, 1e-6)) else 1.0) else 1.0;
++                lanes_arr[si] = l;
++                block_items[si] = .{ .lane = l, .pending = it.pending, .anchor = anchor, .inv_t = inv_t };
++            }
++            try dfwd.encodeBlockBatch(self.runCtx(), self.stream, block_items[0..holds.len]);
++            try self.finishHoldBatch(lanes_arr[0..holds.len], holds);
++            return;
++        }
+         if (absorbs.len > 0) try absorbFn(ptr, absorbs);
+         if (holds.len > 0) try holdFn(ptr, holds);
+     }
 diff --git a/zig/src/families/nemochonk/cuda/dflash2_forward.zig b/zig/src/families/nemochonk/cuda/dflash2_forward.zig
-index 6d3473c8..a1e2b27e 100644
+index 6d3473c8..f2784d30 100644
 --- a/zig/src/families/nemochonk/cuda/dflash2_forward.zig
 +++ b/zig/src/families/nemochonk/cuda/dflash2_forward.zig
 @@ -20,6 +20,7 @@ pub const RunCtx = struct {
@@ -1034,27 +2106,335 @@ index 6d3473c8..a1e2b27e 100644
              .K = c.hidden,
              .N = 2 * kvw,
              .rows = rows,
-@@ -74,24 +95,43 @@ pub fn absorbRows(ctx: RunCtx, s: Stream, l: *const st.Lane, taps: Ref, start: u
+@@ -74,24 +95,358 @@ pub fn absorbRows(ctx: RunCtx, s: Stream, l: *const st.Lane, taps: Ref, start: u
      }
  }
  
 -pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anchor: u64, inv_t: f32) !void {
++pub const AbsorbSlice = struct {
++    lane: *const st.Lane,
++    start: u64,
++    rows: u32,
++};
++
++pub fn absorbBatch(ctx: RunCtx, s: Stream, taps: Ref, total_rows: u32, slices: []const AbsorbSlice) !void {
++    const c = ctx.config;
++    const w = ctx.weights;
++    const sc = ctx.scratch;
++    const f = ctx.funcs;
++    const kvw = c.kvWidth();
++    try df2Mat(ctx, s, taps, w.fc, sc.ref("fcx"), sc.ref("lbf11_tmp"), .{
++        .K = c.tapWidth(),
++        .N = c.hidden,
++        .rows = total_rows,
++        .x_stride = c.tapWidth(),
++        .y_stride = c.hidden,
++    });
++    try dk.norm16(f, s, sc.ref("fcx"), w.hidden_norm, sc.ref("hctx"), .{
++        .rows = total_rows,
++        .width = c.hidden,
++        .eps = c.eps,
++        .add = 0,
++    });
++    const kv_layer_bytes = st.absorb_rows * 2 * @as(usize, kvw) * 2;
++    const kv_row_bytes: usize = 2 * @as(usize, kvw) * 2;
++    for (0..c.layers) |i| {
++        const L = &w.layers[i];
++        const kv_dst = sc.ref("kv").at(i * kv_layer_bytes);
++        try df2Mat(ctx, s, sc.ref("hctx"), L.kv_fused, kv_dst, sc.ref("lbf11_tmp"), .{
++            .K = c.hidden,
++            .N = 2 * kvw,
++            .rows = total_rows,
++            .x_stride = c.hidden,
++            .y_stride = 2 * kvw,
++        });
++        var row_off: usize = 0;
++        for (slices) |sl| {
++            try dk.prep(f, s, kv_dst.at(row_off * kv_row_bytes), L.q_norm, L.k_norm, sc.ref("q"), sl.lane.k[i], sl.lane.v[i], .{
++                .rows = sl.rows,
++                .heads = 0,
++                .kv_heads = c.kv_heads,
++                .pos0 = @intCast(sl.start),
++                .stride = 2 * kvw,
++                .q_off = 0,
++                .k_off = 0,
++                .v_off = kvw,
++                .ring = c.ring(i),
++                .rope = @intFromBool(c.rope[i]),
++                .eps = c.eps,
++                .theta = c.theta,
++            });
++            row_off += sl.rows;
++        }
++    }
++}
++
++pub const BlockItem = struct {
++    lane: *const st.Lane,
++    pending: u32,
++    anchor: u64,
++    inv_t: f32,
++};
++
++/// Batched multi-stream DFlash2 block forward (2..max_batch streams): single weight read for all GEMMs!
++pub fn encodeBlockBatch(ctx: RunCtx, s: Stream, items: []const BlockItem) !void {
+     const c = ctx.config;
+     const w = ctx.weights;
+     const sc = ctx.scratch;
+     const f = ctx.funcs;
++    const S: u32 = @intCast(items.len);
+     const n = c.block;
++    const n_tot = S * n;
+     const h = c.hidden;
+     const qw = c.qWidth();
+     const kvw = c.kvWidth();
+     const stride = qw + 2 * kvw;
+ 
++    const h_ids = sc.h_ids.slice(u32)[0..n_tot];
++    const h_seq = sc.h_seq.slice(u32)[0..n_tot];
++    for (items, 0..) |it, si| {
++        const base = si * n;
++        h_ids[base] = it.pending;
++        @memset(h_ids[base + 1 .. base + n], c.mask);
++        h_seq[base] = it.pending;
++    }
++    try sc.d.check(sc.d.api.cuMemcpyHtoDAsync_v2(sc.ids.ptr, h_ids.ptr, n_tot * 4, s.handle), "cuMemcpyHtoDAsync");
++    try sc.d.check(sc.d.api.cuMemcpyHtoDAsync_v2(sc.seq.ptr, h_seq.ptr, n_tot * 4, s.handle), "cuMemcpyHtoDAsync");
++
++    try dk.embed(f, s, sc.ref("ids"), ctx.target.head.tok_emb_lo, ctx.target.head.tok_emb_hi, ctx.target.head.vocab_half, sc.ref("resid"), n_tot, h);
++    try dk.norm(f, s, sc.ref("resid"), sc.ref("y"), w.layers[0].in_norm, sc.ref("x"), .{
++        .rows = n_tot,
++        .width = h,
++        .eps = c.eps,
++        .add = 0,
++    });
++
++    for (0..c.layers) |i| {
++        const L = &w.layers[i];
++        try df2Mat(ctx, s, sc.ref("x"), L.attn_conv.proj, sc.ref("dyn"), null, .{
++            .K = h,
++            .N = c.dyn(),
++            .rows = n_tot,
++            .x_stride = h,
++            .y_stride = c.dyn(),
++        });
++        try dk.conv(f, s, sc.ref("x"), sc.ref("dyn"), L.attn_conv.base, sc.ref("xc"), .{
++            .rows = n_tot,
++            .width = h,
++            .block = n,
++            .groups = c.convGroups(),
++            .side = 0,
++            .taps = c.conv,
++        });
++        try df2Mat(ctx, s, sc.ref("xc"), L.qkv_fused, sc.ref("qkv"), null, .{
++            .K = h,
++            .N = stride,
++            .rows = n_tot,
++            .x_stride = h,
++            .y_stride = stride,
++        });
++
++        const span = c.span(i);
++        for (items, 0..) |it, si| {
++            const qkv_s = sc.ref("qkv").at(si * @as(usize, n) * stride * 2);
++            const q_s = sc.ref("q").at(si * @as(usize, n) * qw * 2);
++            const attn_s = sc.ref("attn").at(si * @as(usize, n) * qw * 2);
++            try dk.prep(f, s, qkv_s, L.q_norm, L.k_norm, q_s, it.lane.k[i], it.lane.v[i], .{
++                .rows = n,
++                .heads = c.heads,
++                .kv_heads = c.kv_heads,
++                .pos0 = @intCast(it.anchor),
++                .stride = stride,
++                .q_off = 0,
++                .k_off = qw,
++                .v_off = qw + kvw,
++                .ring = c.ring(i),
++                .rope = @intFromBool(c.rope[i]),
++                .eps = c.eps,
++                .theta = c.theta,
++            });
++            const hi = it.anchor + n;
++            const lo = @max((it.anchor + 1) -| span, it.lane.from);
++            const first = lo / st.key_block;
++            const blocks = (hi - 1) / st.key_block - first + 1;
++            const va = dk.VecArgs{
++                .rows = n,
++                .pos0 = @intCast(it.anchor),
++                .heads = c.heads,
++                .groups = c.kv_heads,
++                .blocks = @intCast(blocks),
++                .chunk = st.key_block,
++                .first = @intCast(first),
++                .scale = 1.0 / @sqrt(@as(f32, cfg.head_dim)),
++                .hi = @intCast(hi),
++                .window = span,
++                .ring = c.ring(i),
++                .floor = @intCast(it.lane.from),
++            };
++            try dk.attend(f, s, q_s, it.lane.k[i], it.lane.v[i], sc.ref("pm"), sc.ref("pl"), sc.ref("po"), va);
++            try dk.attendMerge(f, s, sc.ref("pm"), sc.ref("pl"), sc.ref("po"), attn_s, va);
++        }
++
++        try df2Mat(ctx, s, sc.ref("attn"), L.o_proj, sc.ref("y"), null, .{
++            .K = qw,
++            .N = h,
++            .rows = n_tot,
++            .x_stride = qw,
++            .y_stride = h,
++        });
++        try dk.convAddNorm(f, s, sc.ref("resid"), sc.ref("y"), sc.ref("dyn"), L.attn_conv.base, L.post_norm, sc.ref("x"), .{
++            .rows = n_tot,
++            .width = h,
++            .block = n,
++            .groups = c.convGroups(),
++            .side = 1,
++            .taps = c.conv,
++            .eps = c.eps,
++        });
++        try df2Mat(ctx, s, sc.ref("x"), L.mlp_conv.proj, sc.ref("dyn"), null, .{
++            .K = h,
++            .N = c.dyn(),
++            .rows = n_tot,
++            .x_stride = h,
++            .y_stride = c.dyn(),
++        });
++        try dk.conv(f, s, sc.ref("x"), sc.ref("dyn"), L.mlp_conv.base, sc.ref("xc"), .{
++            .rows = n_tot,
++            .width = h,
++            .block = n,
++            .groups = c.convGroups(),
++            .side = 0,
++            .taps = c.conv,
++        });
++        try df2Mat(ctx, s, sc.ref("xc"), L.gate_up_fused, sc.ref("gu"), null, .{
++            .K = h,
++            .N = 2 * c.ffn,
++            .rows = n_tot,
++            .x_stride = h,
++            .y_stride = 2 * c.ffn,
++        });
++        try dk.silu(f, s, sc.ref("gu"), sc.ref("act"), n_tot, c.ffn);
++        try df2Mat(ctx, s, sc.ref("act"), L.down_proj, sc.ref("y"), null, .{
++            .K = c.ffn,
++            .N = h,
++            .rows = n_tot,
++            .x_stride = c.ffn,
++            .y_stride = h,
++        });
++        const next_nw = if (i + 1 < c.layers) w.layers[i + 1].in_norm else w.norm;
++        try dk.convAddNorm(f, s, sc.ref("resid"), sc.ref("y"), sc.ref("dyn"), L.mlp_conv.base, next_nw, sc.ref("x"), .{
++            .rows = n_tot,
++            .width = h,
++            .block = n,
++            .groups = c.convGroups(),
++            .side = 1,
++            .taps = c.conv,
++            .eps = c.eps,
++        });
++    }
++
++    const slots = n - 1;
++    const use_short = ctx.use_shortlist and ctx.target.head.draft_lm_head != null;
++    const head_v: u32 = if (use_short) @min(ctx.shortlist_vocab, ctx.target.head.draft_lm_head.?.rows()) else c.vocab;
++    const has_lut = use_short and ctx.target.head.draft_lut != null;
++    const lut_ref: Ref = if (has_lut) ctx.target.head.draft_lut.? else sc.ref("ids");
++
++    if (use_short) {
++        if (ctx.draft_head_q) |dhq| {
++            try df2Mat(ctx, s, sc.ref("x"), dhq, sc.ref("logits"), null, .{
++                .K = h,
++                .N = head_v,
++                .rows = n_tot,
++                .x_stride = h,
++                .y_stride = head_v,
++            });
++        } else {
++            const dh = ctx.target.head.draft_lm_head.?.sliceRows(0, head_v);
++            try ctx.k.denseMat(s, sc.ref("x"), dh, sc.ref("logits"), null, false, .{
++                .K = h,
++                .N = head_v,
++                .rows = n_tot,
++                .x_stride = h,
++                .y_stride = head_v,
++            });
++        }
++    } else {
++        const lo_n = ctx.target.head.lm_head_lo.rows();
++        const hi_n = ctx.target.head.lm_head_hi.rows();
++        try ctx.k.denseMat(s, sc.ref("x"), ctx.target.head.lm_head_lo, sc.ref("logits"), null, false, .{
++            .K = h,
++            .N = lo_n,
++            .rows = n_tot,
++            .x_stride = h,
++            .y_stride = head_v,
++        });
++        try ctx.k.denseMat(s, sc.ref("x"), ctx.target.head.lm_head_hi, sc.ref("logits").at(@as(usize, lo_n) * 2), null, false, .{
++            .K = h,
++            .N = hi_n,
++            .rows = n_tot,
++            .x_stride = h,
++            .y_stride = head_v,
++        });
++    }
++    try df2Mat(ctx, s, sc.ref("x"), w.hproj, sc.ref("hid"), null, .{
++        .K = h,
++        .N = c.rank,
++        .rows = n_tot,
++        .x_stride = h,
++        .y_stride = c.rank,
++    });
++
++    const ta = dk.TopkArgs{
++        .rows = slots,
++        .vocab = head_v,
++        .k = c.top,
++        .stride = head_v,
++        .chunks = (head_v + 2047) / 2048,
++        .has_lut = @intFromBool(has_lut),
++    };
++    for (items, 0..) |it, si| {
++        const logits_s = sc.ref("logits").at((si * @as(usize, n) + 1) * head_v * 2);
++        const hid_s = sc.ref("hid").at((si * @as(usize, n) + 1) * c.rank * 2);
++        const seq_s = sc.ref("seq").at(si * @as(usize, n) * 4);
++        const probs_s = sc.ref("probs").at(si * @as(usize, slots) * 4);
++        const tp_s = sc.ref("tree_parents").at(si * @as(usize, n) * 4);
++        try dk.topk32Part(f, s, logits_s, sc.ref("pval"), sc.ref("pid"), lut_ref, ta);
++        try dk.topk32Join(f, s, sc.ref("pval"), sc.ref("pid"), sc.ref("tval"), sc.ref("tid"), ta);
++        if (ctx.tree_mode) {
++            try dk.treeWalk(f, s, sc.ref("tval"), sc.ref("tid"), hid_s, w.pred_cb, w.succ_cb, seq_s, probs_s, tp_s, .{
++                .slots = slots,
++                .rank = c.rank,
++                .top = c.top,
++                .vocab = c.vocab,
++                .max_nodes = @min(ctx.max_tree_nodes, slots),
++                .root_branch = ctx.root_branch,
++                .deep_branch = ctx.deep_branch,
++                .softcap = c.softcap,
++                .inv_t = it.inv_t,
++                .min_prob = ctx.min_prob,
++            });
++        } else {
++            try dk.walk(f, s, sc.ref("tval"), sc.ref("tid"), hid_s, w.pred_cb, w.succ_cb, seq_s, probs_s, .{
++                .slots = slots,
++                .rank = c.rank,
++                .top = c.top,
++                .vocab = c.vocab,
++                .softcap = c.softcap,
++                .inv_t = it.inv_t,
++            });
++        }
++    }
++}
++
 +pub const GraphBlocks = struct {
 +    slide: u32,
 +    full: u32,
 +};
 +
 +pub fn uploadBlockInputs(ctx: RunCtx, s: Stream, pending: u32, anchor: u64, floor: u64) !void {
-     const c = ctx.config;
--    const w = ctx.weights;
-     const sc = ctx.scratch;
--    const f = ctx.funcs;
-     const n = c.block;
--    const h = c.hidden;
--    const qw = c.qWidth();
--    const kvw = c.kvWidth();
--    const stride = qw + 2 * kvw;
--
++    const c = ctx.config;
++    const sc = ctx.scratch;
++    const n = c.block;
      const h_ids = sc.h_ids.slice(u32)[0..n];
      h_ids[0] = pending;
      @memset(h_ids[1..n], c.mask);
@@ -1086,7 +2466,7 @@ index 6d3473c8..a1e2b27e 100644
  
      try dk.embed(f, s, sc.ref("ids"), ctx.target.head.tok_emb_lo, ctx.target.head.tok_emb_hi, ctx.target.head.vocab_half, sc.ref("resid"), n, h);
  
-@@ -105,7 +145,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -105,7 +460,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
  
      for (0..c.layers) |i| {
          const L = &w.layers[i];
@@ -1095,7 +2475,7 @@ index 6d3473c8..a1e2b27e 100644
              .K = h,
              .N = c.dyn(),
              .rows = n,
-@@ -120,14 +160,14 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -120,14 +475,14 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
              .side = 0,
              .taps = c.conv,
          });
@@ -1112,7 +2492,7 @@ index 6d3473c8..a1e2b27e 100644
              .rows = n,
              .heads = c.heads,
              .kv_heads = c.kv_heads,
-@@ -140,7 +180,12 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -140,7 +495,12 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
              .rope = @intFromBool(c.rope[i]),
              .eps = c.eps,
              .theta = c.theta,
@@ -1126,7 +2506,7 @@ index 6d3473c8..a1e2b27e 100644
  
          const span = c.span(i);
          const lo = @max((anchor + 1) -| span, l.from);
-@@ -160,9 +205,15 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -160,9 +520,15 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
              .ring = c.ring(i),
              .floor = @intCast(l.from),
          };
@@ -1145,7 +2525,7 @@ index 6d3473c8..a1e2b27e 100644
              .K = qw,
              .N = h,
              .rows = n,
-@@ -178,7 +229,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -178,7 +544,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
              .taps = c.conv,
              .eps = c.eps,
          });
@@ -1154,7 +2534,7 @@ index 6d3473c8..a1e2b27e 100644
              .K = h,
              .N = c.dyn(),
              .rows = n,
-@@ -193,7 +244,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -193,7 +559,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
              .side = 0,
              .taps = c.conv,
          });
@@ -1163,7 +2543,7 @@ index 6d3473c8..a1e2b27e 100644
              .K = h,
              .N = 2 * c.ffn,
              .rows = n,
-@@ -201,7 +252,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -201,7 +567,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
              .y_stride = 2 * c.ffn,
          });
          try dk.silu(f, s, sc.ref("gu"), sc.ref("act"), n, c.ffn);
@@ -1172,7 +2552,7 @@ index 6d3473c8..a1e2b27e 100644
              .K = c.ffn,
              .N = h,
              .rows = n,
-@@ -228,14 +279,24 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -228,14 +594,24 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
      const lut_ref: Ref = if (has_lut) ctx.target.head.draft_lut.? else sc.ref("ids");
  
      if (use_short) {
@@ -1205,7 +2585,7 @@ index 6d3473c8..a1e2b27e 100644
      } else {
          const lo_n = ctx.target.head.lm_head_lo.rows();
          const hi_n = ctx.target.head.lm_head_hi.rows();
-@@ -254,7 +315,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
+@@ -254,7 +630,7 @@ pub fn encodeBlock(ctx: RunCtx, s: Stream, l: *const st.Lane, pending: u32, anch
              .y_stride = head_v,
          });
      }
@@ -1399,10 +2779,18 @@ index c32fedd8..cddbccf9 100644
      const t = std.testing;
      try t.expectEqual(@as(usize, 16), @sizeOf(NormArgs));
 diff --git a/zig/src/families/nemochonk/cuda/dflash2_state.zig b/zig/src/families/nemochonk/cuda/dflash2_state.zig
-index 39900499..59946f2b 100644
+index 39900499..54b74bc8 100644
 --- a/zig/src/families/nemochonk/cuda/dflash2_state.zig
 +++ b/zig/src/families/nemochonk/cuda/dflash2_state.zig
-@@ -46,11 +46,13 @@ pub const Scratch = struct {
+@@ -11,6 +11,7 @@ const Ref = kernels.Ref;
+ 
+ pub const absorb_rows: usize = 512;
+ pub const key_block: u32 = 128;
++pub const max_batch: usize = 8;
+ 
+ pub const Scratch = struct {
+     d: *const Driver,
+@@ -46,15 +47,19 @@ pub const Scratch = struct {
      hctx: DeviceBuffer,
      kv: DeviceBuffer,
      lbf11_tmp: DeviceBuffer,
@@ -1416,7 +2804,58 @@ index 39900499..59946f2b 100644
  
      pub fn init(d: *const Driver, c: *const cfg.Config, head_vocab: u32) !Scratch {
          const n: usize = c.block;
-@@ -92,6 +94,7 @@ pub const Scratch = struct {
+         const dm: usize = n - 1;
++        const nb: usize = n * max_batch;
++        const dmb: usize = dm * max_batch;
+         const h: usize = c.hidden;
+         const qw: usize = c.qWidth();
+         const kvw: usize = c.kvWidth();
+@@ -64,34 +69,35 @@ pub const Scratch = struct {
+         const tmp_bytes: usize = @max(@as(usize, h) * c.tapWidth() * 2, @as(usize, 2 * kvw) * h * 2);
+ 
+         const dev_specs = .{
+-            .{ "ids", n * 4 },
+-            .{ "resid", n * h * 4 },
+-            .{ "x", n * h * 2 },
+-            .{ "xc", n * h * 2 },
+-            .{ "dyn", n * c.dyn() * 2 },
+-            .{ "qkv", n * (qw + 2 * kvw) * 2 },
+-            .{ "q", n * qw * 2 },
++            .{ "ids", nb * 4 },
++            .{ "resid", nb * h * 4 },
++            .{ "x", nb * h * 2 },
++            .{ "xc", nb * h * 2 },
++            .{ "dyn", nb * c.dyn() * 2 },
++            .{ "qkv", nb * (qw + 2 * kvw) * 2 },
++            .{ "q", nb * qw * 2 },
+             .{ "pm", parts * 4 },
+             .{ "pl", parts * 4 },
+             .{ "po", parts * cfg.head_dim * 4 },
+-            .{ "attn", n * qw * 2 },
+-            .{ "y", n * h * 2 },
+-            .{ "gu", n * 2 * c.ffn * 2 },
+-            .{ "act", n * c.ffn * 2 },
+-            .{ "logits", dm * @as(usize, head_vocab) * 2 },
++            .{ "attn", nb * qw * 2 },
++            .{ "y", nb * h * 2 },
++            .{ "gu", nb * 2 * c.ffn * 2 },
++            .{ "act", nb * c.ffn * 2 },
++            .{ "logits", nb * @as(usize, head_vocab) * 2 },
+             .{ "pval", dm * chunks * c.top * 4 },
+             .{ "pid", dm * chunks * c.top * 4 },
+-            .{ "hid", dm * c.rank * 2 },
++            .{ "hid", nb * c.rank * 2 },
+             .{ "tval", dm * c.top * 4 },
+             .{ "tid", dm * c.top * 4 },
+-            .{ "seq", n * 4 },
+-            .{ "probs", dm * 4 },
+-            .{ "tree_parents", n * 4 },
+-            .{ "tap_gather", n * @as(usize, c.tapWidth()) * 2 },
++            .{ "seq", nb * 4 },
++            .{ "probs", dmb * 4 },
++            .{ "tree_parents", nb * 4 },
++            .{ "tap_gather", @max(nb, a) * @as(usize, c.tapWidth()) * 2 },
+             .{ "fcx", a * h * 2 },
              .{ "hctx", a * h * 2 },
              .{ "kv", @as(usize, c.layers) * a * 2 * kvw * 2 },
              .{ "lbf11_tmp", tmp_bytes },
@@ -1424,16 +2863,27 @@ index 39900499..59946f2b 100644
          };
          @setEvalBranchQuota(20000);
  
-@@ -130,6 +133,8 @@ pub const Scratch = struct {
-         s.h_probs = try HostBuffer.alloc(d, @max(dm * 4, 16));
+@@ -123,13 +129,15 @@ pub const Scratch = struct {
+             @field(s, b[0]) = .{ .d = d, .ptr = s.slabs[buf_slab[bi]].ptr + buf_off[bi], .len = sz, .borrowed = true };
+         }
+ 
+-        s.h_ids = try HostBuffer.alloc(d, @max(n * 4, 16));
++        s.h_ids = try HostBuffer.alloc(d, @max(nb * 4, 16));
+         errdefer s.h_ids.free();
+-        s.h_seq = try HostBuffer.alloc(d, @max(n * 4, 16));
++        s.h_seq = try HostBuffer.alloc(d, @max(nb * 4, 16));
+         errdefer s.h_seq.free();
+-        s.h_probs = try HostBuffer.alloc(d, @max(dm * 4, 16));
++        s.h_probs = try HostBuffer.alloc(d, @max(dmb * 4, 16));
          errdefer s.h_probs.free();
-         s.h_tree_parents = try HostBuffer.alloc(d, @max(n * 4, 16));
+-        s.h_tree_parents = try HostBuffer.alloc(d, @max(n * 4, 16));
++        s.h_tree_parents = try HostBuffer.alloc(d, @max(nb * 4, 16));
 +        errdefer s.h_tree_parents.free();
 +        s.h_dyn_pos = try HostBuffer.alloc(d, 16);
          return s;
      }
  
-@@ -138,6 +143,7 @@ pub const Scratch = struct {
+@@ -138,6 +146,7 @@ pub const Scratch = struct {
      }
  
      pub fn deinit(s: *Scratch) void {
@@ -1603,6 +3053,650 @@ index eed690ed..cc831f31 100644
              },
          };
      }
+diff --git a/zig/src/families/nemochonk/cuda/forward.zig b/zig/src/families/nemochonk/cuda/forward.zig
+index 6f03053b..59d7b830 100644
+--- a/zig/src/families/nemochonk/cuda/forward.zig
++++ b/zig/src/families/nemochonk/cuda/forward.zig
+@@ -16,6 +16,7 @@ pub const ForwardOpts = struct {
+     logits_rows: u32 = 1,
+     stop_after_block: ?u32 = null,
+     argmax_only: bool = false,
++    skip_argmax: bool = false,
+     taps: ?taps_mod.TapCtx = null,
+ };
+ 
+@@ -163,7 +164,9 @@ pub fn encodeTarget(
+             const da_hi = kernels.DenseArgs{ .K = H, .N = m.head.lm_head_hi.rows(), .rows = lr, .x_stride = H, .y_stride = c.vocab };
+             try k.dense(s, h_ref, m.head.lm_head_lo, sc.ref("logits"), true, da_lo);
+             try k.dense(s, h_ref, m.head.lm_head_hi, sc.ref("logits").at(@as(usize, m.head.lm_head_lo.rows()) * 4), true, da_hi);
+-            try k.argmaxF32(s, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, c.vocab);
++            if (!opts.skip_argmax) {
++                try k.argmaxF32(s, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, c.vocab);
++            }
+         }
+     }
+ }
+diff --git a/zig/src/families/nemochonk/cuda/forward_graphs.zig b/zig/src/families/nemochonk/cuda/forward_graphs.zig
+index 456fde9d..b3343303 100644
+--- a/zig/src/families/nemochonk/cuda/forward_graphs.zig
++++ b/zig/src/families/nemochonk/cuda/forward_graphs.zig
+@@ -19,19 +19,34 @@ pub const GraphKey = struct {
+     kind: enum(u8) { decode_r1, verify_single, draft_chain, fused_mtp, mtp_top4 },
+     p1: u8 = 0,
+     p2: u8 = 0,
+-    long_ctx: bool = false,
++    nseg: u8 = 1,
++    sparse_bkt: u8 = 0,
+ };
+ 
++fn sparseBucket(max_pos: u32, dsa_topk: u32, max_ctx: u32) struct { bkt: u8, len: u32 } {
++    const need = max_pos + 1;
++    if (need <= dsa_topk) return .{ .bkt = 0, .len = 0 };
++    var len: u32 = @min(dsa_topk * 2, max_ctx);
++    var bkt: u8 = 1;
++    while (len < need and len < max_ctx) {
++        len = @min(len * 2, max_ctx);
++        bkt += 1;
++    }
++    return .{ .bkt = bkt, .len = len };
++}
++
+ pub const GraphCache = struct {
+-    const max_entries = 64;
++    const max_entries = 128;
+     enabled: bool = true,
+     keys: [max_entries]GraphKey = undefined,
+     execs: [max_entries]cuda.graph.Exec = undefined,
+     len: usize = 0,
++    evict_idx: usize = 0,
+ 
+     pub fn deinit(gc: *GraphCache) void {
+         for (gc.execs[0..gc.len]) |*e| e.deinit();
+         gc.len = 0;
++        gc.evict_idx = 0;
+     }
+ 
+     pub fn find(gc: *const GraphCache, key: GraphKey) ?cuda.graph.Exec {
+@@ -47,8 +62,11 @@ pub const GraphCache = struct {
+             gc.execs[gc.len] = exec;
+             gc.len += 1;
+         } else {
+-            var tmp = exec;
+-            tmp.deinit();
++            const idx = gc.evict_idx % max_entries;
++            gc.evict_idx += 1;
++            gc.execs[idx].deinit();
++            gc.keys[idx] = key;
++            gc.execs[idx] = exec;
+         }
+     }
+ 
+@@ -76,15 +94,16 @@ pub const GraphCache = struct {
+         sc: *Scratch,
+         s: Stream,
+         argmax_only: bool,
++        skip_argmax: bool,
+         taps: ?taps_mod.TapCtx,
+     ) !void {
+-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk);
+-        if (!gc.enabled or long_ctx or sc.nseg != 1 or sc.rows != 1 or !sc.gdp_commit_nokept) {
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .taps = taps });
++        if (!gc.enabled or sc.nseg != 1 or sc.rows != 1 or !sc.gdp_commit_nokept) {
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
+             return;
+         }
+-        const p2: u8 = @intCast(@as(u32, @intFromBool(argmax_only)) | (@as(u32, @intFromBool(taps != null)) << 1));
+-        const key = GraphKey{ .kind = .decode_r1, .p1 = 1, .p2 = p2, .long_ctx = false };
++        const sb = sparseBucket(sc.max_pos, m.c.dsa_topk, st.limits.max_ctx);
++        const p2: u8 = @intCast(@as(u32, @intFromBool(argmax_only)) | (@as(u32, @intFromBool(taps != null)) << 1) | (@as(u32, @intFromBool(skip_argmax)) << 2));
++        const key = GraphKey{ .kind = .decode_r1, .p1 = 1, .p2 = p2, .nseg = 1, .sparse_bkt = sb.bkt };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+             return;
+@@ -92,13 +111,13 @@ pub const GraphCache = struct {
+         const prev_gm = sc.graph_mode;
+         const prev_sl = sc.graph_sparse_len;
+         sc.graph_mode = true;
+-        sc.graph_sparse_len = 0;
++        sc.graph_sparse_len = sb.len;
+         defer {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+         }
+         try cuda.graph.beginCapture(s, .thread_local);
+-        encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .taps = taps }) catch |err| {
++        encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps }) catch |err| {
+             var g = cuda.graph.endCapture(s) catch null;
+             if (g) |*gr| gr.deinit();
+             return err;
+@@ -106,7 +125,7 @@ pub const GraphCache = struct {
+         if (!try gc.finishCapture(s, key)) {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .taps = taps });
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
+         }
+     }
+ 
+@@ -119,15 +138,16 @@ pub const GraphCache = struct {
+         s: Stream,
+         logits_rows: u32,
+         argmax_only: bool,
++        skip_argmax: bool,
+         taps: ?taps_mod.TapCtx,
+     ) !void {
+-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk);
+-        if (!gc.enabled or long_ctx or sc.nseg != 1 or sc.rows > 16 or sc.gdp_commit_nokept) {
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .taps = taps });
++        if (!gc.enabled or sc.nseg == 0 or sc.nseg > 8 or sc.rows == 0 or sc.rows > 16 or sc.gdp_commit_nokept) {
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
+             return;
+         }
+-        const p2: u8 = @intCast((logits_rows & 0x1F) | (@as(u32, @intFromBool(argmax_only)) << 5) | (@as(u32, @intFromBool(taps != null)) << 6));
+-        const key = GraphKey{ .kind = .verify_single, .p1 = @intCast(sc.rows), .p2 = p2, .long_ctx = false };
++        const sb = sparseBucket(sc.max_pos, m.c.dsa_topk, st.limits.max_ctx);
++        const p2: u8 = @intCast((logits_rows & 0x1F) | (@as(u32, @intFromBool(argmax_only)) << 5) | (@as(u32, @intFromBool(taps != null)) << 6) | (@as(u32, @intFromBool(skip_argmax)) << 7));
++        const key = GraphKey{ .kind = .verify_single, .p1 = @intCast(sc.rows), .p2 = p2, .nseg = @intCast(sc.nseg), .sparse_bkt = sb.bkt };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+             return;
+@@ -135,13 +155,13 @@ pub const GraphCache = struct {
+         const prev_gm = sc.graph_mode;
+         const prev_sl = sc.graph_sparse_len;
+         sc.graph_mode = true;
+-        sc.graph_sparse_len = 0;
++        sc.graph_sparse_len = sb.len;
+         defer {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+         }
+         try cuda.graph.beginCapture(s, .thread_local);
+-        encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .taps = taps }) catch |err| {
++        encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps }) catch |err| {
+             var g = cuda.graph.endCapture(s) catch null;
+             if (g) |*gr| gr.deinit();
+             return err;
+@@ -149,7 +169,7 @@ pub const GraphCache = struct {
+         if (!try gc.finishCapture(s, key)) {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .taps = taps });
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
+         }
+     }
+ 
+@@ -164,12 +184,13 @@ pub const GraphCache = struct {
+         draft_depth: u32,
+         mtp_pos: u32,
+     ) !void {
+-        const long_ctx = (sc.max_pos + 1 > m.c.dsa_topk) or (mtp_pos + sync_rows + draft_depth > m.c.dsa_topk);
+-        if (!gc.enabled or long_ctx or sync_rows > 6 or draft_depth > 6) {
++        if (!gc.enabled or sync_rows > 6 or draft_depth > 6) {
+             try encodeFusedMtpVerifyEx(m, k, st, sc, s, sync_rows, draft_depth, mtp_pos);
+             return;
+         }
+-        const key = GraphKey{ .kind = .fused_mtp, .p1 = @intCast(sync_rows), .p2 = @intCast(draft_depth), .long_ctx = false };
++        const max_p = @max(sc.max_pos, mtp_pos + sync_rows + draft_depth -| 1);
++        const sb = sparseBucket(max_p, m.c.dsa_topk, st.limits.max_ctx);
++        const key = GraphKey{ .kind = .fused_mtp, .p1 = @intCast(sync_rows), .p2 = @intCast(draft_depth), .nseg = 1, .sparse_bkt = sb.bkt };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+             return;
+@@ -177,7 +198,7 @@ pub const GraphCache = struct {
+         const prev_gm = sc.graph_mode;
+         const prev_sl = sc.graph_sparse_len;
+         sc.graph_mode = true;
+-        sc.graph_sparse_len = 0;
++        sc.graph_sparse_len = sb.len;
+         defer {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+@@ -260,12 +281,12 @@ pub const GraphCache = struct {
+             }
+         }.go;
+ 
+-        const long_ctx = (mtp_start + sync_rows + depth > m.c.dsa_topk);
+-        if (!gc.enabled or long_ctx or sync_rows == 0 or sync_rows > 8 or depth > 8) {
++        if (!gc.enabled or sync_rows == 0 or sync_rows > 8 or depth > 8) {
+             try encodeBody(m, k, st, sc, s, sync_rows, depth, mtp_start);
+             return;
+         }
+-        const key = GraphKey{ .kind = .draft_chain, .p1 = @intCast(sync_rows), .p2 = @intCast(depth), .long_ctx = false };
++        const sb = sparseBucket(mtp_start + sync_rows + depth -| 1, m.c.dsa_topk, st.limits.max_ctx);
++        const key = GraphKey{ .kind = .draft_chain, .p1 = @intCast(sync_rows), .p2 = @intCast(depth), .nseg = 1, .sparse_bkt = sb.bkt };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+             return;
+@@ -273,7 +294,7 @@ pub const GraphCache = struct {
+         const prev_gm = sc.graph_mode;
+         const prev_sl = sc.graph_sparse_len;
+         sc.graph_mode = true;
+-        sc.graph_sparse_len = 0;
++        sc.graph_sparse_len = sb.len;
+         defer {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+@@ -302,13 +323,13 @@ pub const GraphCache = struct {
+         max_pos: u32,
+         absorb_h_final: bool,
+     ) !void {
+-        const long_ctx = (max_pos + 1 > m.c.dsa_topk);
+         const max_r: u32 = if (absorb_h_final) 8 else 4;
+-        if (!gc.enabled or long_ctx or rows == 0 or rows > max_r or m.head.draft_lm_head == null) {
++        if (!gc.enabled or rows == 0 or rows > max_r or m.head.draft_lm_head == null) {
+             try encodeMtpTop4(m, k, st, sc, s, rows, max_pos, absorb_h_final);
+             return;
+         }
+-        const key = GraphKey{ .kind = .mtp_top4, .p1 = @intCast(rows), .p2 = @intFromBool(absorb_h_final), .long_ctx = false };
++        const sb = sparseBucket(max_pos, m.c.dsa_topk, st.limits.max_ctx);
++        const key = GraphKey{ .kind = .mtp_top4, .p1 = @intCast(rows), .p2 = @intFromBool(absorb_h_final), .nseg = 1, .sparse_bkt = sb.bkt };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+             return;
+@@ -316,7 +337,7 @@ pub const GraphCache = struct {
+         const prev_gm = sc.graph_mode;
+         const prev_sl = sc.graph_sparse_len;
+         sc.graph_mode = true;
+-        sc.graph_sparse_len = 0;
++        sc.graph_sparse_len = sb.len;
+         defer {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+diff --git a/zig/src/families/nemochonk/cuda/kernel_types.zig b/zig/src/families/nemochonk/cuda/kernel_types.zig
+index 0ce62a07..df99d583 100644
+--- a/zig/src/families/nemochonk/cuda/kernel_types.zig
++++ b/zig/src/families/nemochonk/cuda/kernel_types.zig
+@@ -13,18 +13,18 @@ pub const GemvSet = struct {
+ };
+ 
+ pub const Lbf11GemvSet = struct {
+-    bf16: [6]cuda.Function,
+-    f32: [6]cuda.Function,
++    bf16: [7]cuda.Function,
++    f32: [7]cuda.Function,
+     bf16_1rw: [5]cuda.Function,
+     f32_1rw: [5]cuda.Function,
+-    sk2: [6]cuda.Function,
+-    sk3: [6]cuda.Function,
+-    sk4: [6]cuda.Function,
+-    sk4_gd: [6]cuda.Function,
++    sk2: [7]cuda.Function,
++    sk3: [7]cuda.Function,
++    sk4: [7]cuda.Function,
++    sk4_gd: [7]cuda.Function,
+     mma_bf16: cuda.Function,
+     mma_f32: cuda.Function,
+     mma_gd: cuda.Function,
+-    lmh_reg: [5]cuda.Function, // r2, r3, r4, r5, r8
++    lmh_reg: [6]cuda.Function, // r2, r3, r4, r5, r8, r16
+     lmh_mma: cuda.Function,
+     lmh_join_mr: cuda.Function,
+ };
+@@ -131,6 +131,14 @@ pub const RouteArgs = extern struct {
+     routed_scale: f32,
+ };
+ 
++pub const SampleRow = extern struct {
++    key_base: u64,
++    inv_t: f32,
++    min_log: f32,
++    is_greedy: u32,
++    pad: u32 = 0,
++};
++
+ pub const DenseArgs = extern struct {
+     K: u32,
+     N: u32,
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index fdaad7d6..eda819be 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -23,6 +23,7 @@ pub const WideArgs = kt.WideArgs;
+ pub const WideFastArgs = kt.WideFastArgs;
+ pub const NormArgs = kt.NormArgs;
+ pub const RouteArgs = kt.RouteArgs;
++pub const SampleRow = kt.SampleRow;
+ pub const DenseArgs = kt.DenseArgs;
+ pub const GateDownArgs = kt.GateDownArgs;
+ pub const seg_commit = kt.seg_commit;
+@@ -72,6 +73,10 @@ pub const Kernels = struct {
+     router_topk: Function,
+     argmax_part: Function,
+     argmax_join: Function,
++    sample_max_part: Function,
++    sample_max_join: Function,
++    sample_gumbel_part: Function,
++    sample_gumbel_join: Function,
+     dsa_compact_path: Function,
+ 
+     bf16: GemvSet,
+@@ -85,7 +90,7 @@ pub const Kernels = struct {
+     lbf11_unpack_bf16: Function,
+     lbf11_gather_lut_bf16: Function,
+     lbf11: Lbf11GemvSet,
+-    lbf11_gate_down: [6]Function,
++    lbf11_gate_down: [7]Function,
+     lbf11_lmhead_argmax_r1: Function,
+     lbf11_lmhead_argmax_join: Function,
+     draft_top4_softmax: Function,
+@@ -121,6 +126,8 @@ pub const Kernels = struct {
+     xp_w2_rp4: Function,
+     xp_w1_rp4_m4: Function,
+     xp_w2_rp4_m4: Function,
++    xp_w1_rp8_gt4: Function,
++    xp_w2_rp8_gt4: Function,
+     xp_w1_mma16: Function,
+     xp_w1_mma32: Function,
+     xp_w1_mma64: Function,
+@@ -204,6 +211,10 @@ pub const Kernels = struct {
+             .router_topk = try m_route.function("nc_router_topk"),
+             .argmax_part = try m_route.function("nc_argmax_f32_part"),
+             .argmax_join = try m_route.function("nc_argmax_f32_join"),
++            .sample_max_part = try m_route.function("nc_sample_max_part"),
++            .sample_max_join = try m_route.function("nc_sample_max_join"),
++            .sample_gumbel_part = try m_route.function("nc_sample_gumbel_part"),
++            .sample_gumbel_join = try m_route.function("nc_sample_gumbel_join"),
+             .dsa_compact_path = try m_route.function("nc_dsa_compact_path"),
+             .bf16 = .{
+                 .bf16 = .{
+@@ -239,11 +250,13 @@ pub const Kernels = struct {
+                     try m_lg.function("nc_lbf11_gemv_bf16_r1"), try m_lg.function("nc_lbf11_gemv_bf16_r2"),
+                     try m_lg.function("nc_lbf11_gemv_bf16_r3"), try m_lg.function("nc_lbf11_gemv_bf16_r4"),
+                     try m_lg.function("nc_lbf11_gemv_bf16_r5"), try m_lg.function("nc_lbf11_gemv_bf16_r8"),
++                    try m_lg.function("nc_lbf11_gemv_bf16_r16"),
+                 },
+                 .f32 = .{
+                     try m_lg.function("nc_lbf11_gemv_f32_r1"), try m_lg.function("nc_lbf11_gemv_f32_r2"),
+                     try m_lg.function("nc_lbf11_gemv_f32_r3"), try m_lg.function("nc_lbf11_gemv_f32_r4"),
+                     try m_lg.function("nc_lbf11_gemv_f32_r5"), try m_lg.function("nc_lbf11_gemv_f32_r8"),
++                    try m_lg.function("nc_lbf11_gemv_f32_r16"),
+                 },
+                 .bf16_1rw = .{
+                     try m_lg.function("nc_lbf11_gemv1_bf16_r1"), try m_lg.function("nc_lbf11_gemv1_bf16_r2"),
+@@ -259,21 +272,25 @@ pub const Kernels = struct {
+                     try m_sk.function("nc_lbf11_sk2_bf16_r1"), try m_sk.function("nc_lbf11_sk2_bf16_r2"),
+                     try m_sk.function("nc_lbf11_sk2_bf16_r3"), try m_sk.function("nc_lbf11_sk2_bf16_r4"),
+                     try m_sk.function("nc_lbf11_sk2_bf16_r5"), try m_sk.function("nc_lbf11_sk2_bf16_r8"),
++                    try m_sk.function("nc_lbf11_sk2_bf16_r16"),
+                 },
+                 .sk3 = .{
+                     try m_sk.function("nc_lbf11_sk3_bf16_r1"), try m_sk.function("nc_lbf11_sk3_bf16_r2"),
+                     try m_sk.function("nc_lbf11_sk3_bf16_r3"), try m_sk.function("nc_lbf11_sk3_bf16_r4"),
+                     try m_sk.function("nc_lbf11_sk3_bf16_r5"), try m_sk.function("nc_lbf11_sk3_bf16_r8"),
++                    try m_sk.function("nc_lbf11_sk3_bf16_r16"),
+                 },
+                 .sk4 = .{
+                     try m_sk.function("nc_lbf11_sk4_bf16_r1"), try m_sk.function("nc_lbf11_sk4_bf16_r2"),
+                     try m_sk.function("nc_lbf11_sk4_bf16_r3"), try m_sk.function("nc_lbf11_sk4_bf16_r4"),
+                     try m_sk.function("nc_lbf11_sk4_bf16_r5"), try m_sk.function("nc_lbf11_sk4_bf16_r8"),
++                    try m_sk.function("nc_lbf11_sk4_bf16_r16"),
+                 },
+                 .sk4_gd = .{
+                     try m_sk.function("nc_lbf11_sk4_gd_r1"), try m_sk.function("nc_lbf11_sk4_gd_r2"),
+                     try m_sk.function("nc_lbf11_sk4_gd_r3"), try m_sk.function("nc_lbf11_sk4_gd_r4"),
+                     try m_sk.function("nc_lbf11_sk4_gd_r5"), try m_sk.function("nc_lbf11_sk4_gd_r8"),
++                    try m_sk.function("nc_lbf11_sk4_gd_r16"),
+                 },
+                 .mma_bf16 = try m_sk.function("nc_lbf11_mma_bf16"),
+                 .mma_f32 = try m_sk.function("nc_lbf11_mma_f32"),
+@@ -281,7 +298,7 @@ pub const Kernels = struct {
+                 .lmh_reg = .{
+                     try m_sk.function("nc_lbf11_lmhead_reg_r2"), try m_sk.function("nc_lbf11_lmhead_reg_r3"),
+                     try m_sk.function("nc_lbf11_lmhead_reg_r4"), try m_sk.function("nc_lbf11_lmhead_reg_r5"),
+-                    try m_sk.function("nc_lbf11_lmhead_reg_r8"),
++                    try m_sk.function("nc_lbf11_lmhead_reg_r8"), try m_sk.function("nc_lbf11_lmhead_reg_r16"),
+                 },
+                 .lmh_mma = try m_sk.function("nc_lbf11_lmhead_mma_argmax"),
+                 .lmh_join_mr = try m_sk.function("nc_lbf11_lmhead_argmax_join_mr"),
+@@ -290,6 +307,7 @@ pub const Kernels = struct {
+                 try m_lg.function("nc_lbf11_gate_down_r1"), try m_lg.function("nc_lbf11_gate_down_r2"),
+                 try m_lg.function("nc_lbf11_gate_down_r3"), try m_lg.function("nc_lbf11_gate_down_r4"),
+                 try m_lg.function("nc_lbf11_gate_down_r5"), try m_lg.function("nc_lbf11_gate_down_r8"),
++                try m_lg.function("nc_lbf11_gate_down_r16"),
+             },
+             .lbf11_lmhead_argmax_r1 = try m_lg.function("nc_lbf11_lmhead_argmax_r1"),
+             .lbf11_lmhead_argmax_join = try m_lg.function("nc_lbf11_lmhead_argmax_join"),
+@@ -323,6 +341,8 @@ pub const Kernels = struct {
+             .xp_w2_rp4 = try m_xp_dec.function("nc_xp_w2_rp4"),
+             .xp_w1_rp4_m4 = try m_xp_dec.function("nc_xp_w1_rp4_m4"),
+             .xp_w2_rp4_m4 = try m_xp_dec.function("nc_xp_w2_rp4_m4"),
++            .xp_w1_rp8_gt4 = try m_xp_dec.function("nc_xp_w1_rp8_gt4"),
++            .xp_w2_rp8_gt4 = try m_xp_dec.function("nc_xp_w2_rp8_gt4"),
+             .xp_w1_mma16 = try m_xp_mma.function("nc_xp_w1_mma16"),
+             .xp_w1_mma32 = try m_xp_mma.function("nc_xp_w1_mma32"),
+             .xp_w1_mma64 = try m_xp_mma.function("nc_xp_w1_mma64"),
+@@ -476,6 +496,34 @@ pub const Kernels = struct {
+         try launch(k.argmax_join, .{ .grid = .{ .x = rows }, .block = .{ .x = 128 } }, s, &a2);
+     }
+ 
++    pub fn sampleGumbelF32(k: *const Kernels, s: Stream, logits: Ref, srows: Ref, parts: Ref, out: Ref, rows: u32, V: u32) !void {
++        // Layout inside `parts` (>= 256 KiB): [0..32768) SamplePartOut[16,128], [32768..33024) row_max[16], [33024..41216) max_parts[16,128].
++        const row_max = parts.at(32768);
++        const max_parts = parts.at(33024);
++        var a1 = Args{};
++        a1.add(logits.ptr);
++        a1.add(srows.ptr);
++        a1.add(max_parts.ptr);
++        a1.add(V);
++        try launch(k.sample_max_part, .{ .grid = .{ .x = 128, .y = rows }, .block = .{ .x = 256 } }, s, &a1);
++        var a2 = Args{};
++        a2.add(max_parts.ptr);
++        a2.add(row_max.ptr);
++        try launch(k.sample_max_join, .{ .grid = .{ .x = rows }, .block = .{ .x = 128 } }, s, &a2);
++        var a3 = Args{};
++        a3.add(logits.ptr);
++        a3.add(srows.ptr);
++        a3.add(row_max.ptr);
++        a3.add(parts.ptr);
++        a3.add(V);
++        try launch(k.sample_gumbel_part, .{ .grid = .{ .x = 128, .y = rows }, .block = .{ .x = 256 } }, s, &a3);
++        var a4 = Args{};
++        a4.add(parts.ptr);
++        a4.add(out.ptr);
++        a4.add(V);
++        try launch(k.sample_gumbel_join, .{ .grid = .{ .x = rows }, .block = .{ .x = 128 } }, s, &a4);
++    }
++
+     pub fn gdpDec(k: *const Kernels, s: Stream, qkvg: Ref, y: Ref, gseg: Ref, nseg: u32, gst: GdpState, gw: GdpWeights, ga: GdpArgs) !void {
+         return seq_ops.gdpDec(k, s, qkvg, y, gseg, nseg, gst, gw, ga);
+     }
+@@ -536,6 +584,12 @@ pub const Kernels = struct {
+     pub fn xpW2Rp4(k: *const Kernels, s: Stream, act: Ref, table: Ref, slots: Ref, nslots: Ref, pairs: Ref, xout: Ref, max_slots: u32, xa: XpArgs, m4_only: bool) !void {
+         return seq_ops.xpW2Rp4(k, s, act, table, slots, nslots, pairs, xout, max_slots, xa, m4_only);
+     }
++    pub fn xpW1Rp8Gt4(k: *const Kernels, s: Stream, x: Ref, table: Ref, slots: Ref, nslots: Ref, pairs: Ref, act: Ref, max_slots: u32, xa: XpArgs) !void {
++        return seq_ops.xpW1Rp8Gt4(k, s, x, table, slots, nslots, pairs, act, max_slots, xa);
++    }
++    pub fn xpW2Rp8Gt4(k: *const Kernels, s: Stream, act: Ref, table: Ref, slots: Ref, nslots: Ref, pairs: Ref, xout: Ref, max_slots: u32, xa: XpArgs) !void {
++        return seq_ops.xpW2Rp8Gt4(k, s, act, table, slots, nslots, pairs, xout, max_slots, xa);
++    }
+     pub fn xpW1MmaBucket(k: *const Kernels, s: Stream, bucket: u32, x: Ref, table: Ref, tiles: Ref, nslots: Ref, pairs: ?Ref, act: Ref, max_tiles: u32, xa: XpArgs) !void {
+         return seq_ops.xpW1MmaBucket(k, s, bucket, x, table, tiles, nslots, pairs, act, max_tiles, xa);
+     }
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+index 907fa6d4..dd227245 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -18,7 +18,8 @@ fn rbBucket(rows: u32) usize {
+         3 => 2,
+         4 => 3,
+         5 => 4,
+-        else => 5,
++        6, 7, 8 => 5,
++        else => 6,
+     };
+ }
+ 
+@@ -153,7 +154,7 @@ pub const Ops = struct {
+                     try runBf16Prefill(k, s, x, p.w.ptr, y, out_f32, da);
+                     return;
+                 }
+-                const bi = rbBucket(da.rows);
++                const bi = @min(rbBucket(da.rows), 5);
+                 const f = if (out_f32) k.bf16.f32[bi] else k.bf16.bf16[bi];
+                 const rpb: u32 = if (da.K <= 768) 16 else if (bi == 0) 16 else if (bi <= 4) 8 else 4;
+                 var args = Args{};
+@@ -178,8 +179,8 @@ pub const Ops = struct {
+                 }
+                 const bi = rbBucket(da.rows);
+                 const G = da.K >> 8;
+-                // Intra-block Split-K LBF11 GEMV for r=1..8 (bf16 outputs): 0-ULP invariant with r=1 across r=1..8!
+-                if (!out_f32 and bi <= 5 and da.N <= 16384) {
++                // Intra-block Split-K LBF11 GEMV for r=1..16 (bf16 outputs): 0-ULP invariant with r=1 across r=1..16!
++                if (!out_f32 and bi <= 6 and da.N <= 16384) {
+                     const sk: u32 = if (G == 3)
+                         3
+                     else if (G >= 16 and G % 4 == 0 and da.N <= 4096)
+@@ -241,7 +242,7 @@ pub const Ops = struct {
+                     try launch(k.bf16.mma_gd, .{ .grid = .{ .x = (total_N + 127) / 128, .y = (ga.rows + 63) / 64 }, .block = .{ .x = 256 } }, s, &args);
+                     return;
+                 }
+-                const bi = rbBucket(ga.rows);
++                const bi = @min(rbBucket(ga.rows), 5);
+                 const rpb: u32 = if (bi == 0) 16 else 8;
+                 var args = Args{};
+                 args.add(x.ptr);
+@@ -275,7 +276,7 @@ pub const Ops = struct {
+                     }
+                 }
+                 const bi = rbBucket(ga.rows);
+-                if (bi <= 5 and (ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
++                if (bi <= 6 and (ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
+                     var args = Args{};
+                     args.add(x.ptr);
+                     args.add(p.sm.ptr);
+@@ -289,6 +290,7 @@ pub const Ops = struct {
+                     try launch(k.lbf11.sk4_gd[bi], .{ .grid = .{ .x = total_N }, .block = .{ .x = 128 } }, s, &args);
+                     return;
+                 }
++                const rpb: u32 = if (bi >= 6) 4 else 8;
+                 var args = Args{};
+                 args.add(x.ptr);
+                 args.add(p.sm.ptr);
+@@ -299,7 +301,7 @@ pub const Ops = struct {
+                 args.add(y_down.ptr);
+                 args.add(ga);
+                 args.add(p.e_base);
+-                try launch(k.lbf11_gate_down[bi], .{ .grid = .{ .x = (total_N + 7) / 8 }, .block = .{ .x = 128 } }, s, &args);
++                try launch(k.lbf11_gate_down[bi], .{ .grid = .{ .x = (total_N + rpb - 1) / rpb }, .block = .{ .x = 128 } }, s, &args);
+             },
+         }
+     }
+@@ -326,7 +328,8 @@ pub const Ops = struct {
+             3 => k.lbf11.lmh_reg[1],
+             4 => k.lbf11.lmh_reg[2],
+             5 => k.lbf11.lmh_reg[3],
+-            else => k.lbf11.lmh_reg[4],
++            6, 7, 8 => k.lbf11.lmh_reg[4],
++            else => k.lbf11.lmh_reg[5],
+         };
+ 
+         var a0 = Args{};
+diff --git a/zig/src/families/nemochonk/cuda/kernels_seq.zig b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+index 25323b6d..5439d9aa 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_seq.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+@@ -315,6 +315,30 @@ pub const Ops = struct {
+         try launch(f, .{ .grid = .{ .x = (xa.N + 7) / 8, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);
+     }
+ 
++    pub fn xpW1Rp8Gt4(k: anytype, s: Stream, x: Ref, table: Ref, slots: Ref, nslots: Ref, pairs: Ref, act: Ref, max_slots: u32, xa: XpArgs) !void {
++        var args = Args{};
++        args.add(x.ptr);
++        args.add(table.ptr);
++        args.add(slots.ptr);
++        args.add(nslots.ptr);
++        args.add(pairs.ptr);
++        args.add(act.ptr);
++        args.add(xa);
++        try launch(k.xp_w1_rp8_gt4, .{ .grid = .{ .x = (xa.N + 31) / 32, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);
++    }
++
++    pub fn xpW2Rp8Gt4(k: anytype, s: Stream, act: Ref, table: Ref, slots: Ref, nslots: Ref, pairs: Ref, xout: Ref, max_slots: u32, xa: XpArgs) !void {
++        var args = Args{};
++        args.add(act.ptr);
++        args.add(table.ptr);
++        args.add(slots.ptr);
++        args.add(nslots.ptr);
++        args.add(pairs.ptr);
++        args.add(xout.ptr);
++        args.add(xa);
++        try launch(k.xp_w2_rp8_gt4, .{ .grid = .{ .x = (xa.N + 7) / 8, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);
++    }
++
+     pub fn xpW1MmaBucket(k: anytype, s: Stream, bucket: u32, x: Ref, table: Ref, tiles: Ref, nslots: Ref, pairs: ?Ref, act: Ref, max_tiles: u32, xa: XpArgs) !void {
+         if (max_tiles == 0) return;
+         var args = Args{};
+diff --git a/zig/src/families/nemochonk/cuda/layer.zig b/zig/src/families/nemochonk/cuda/layer.zig
+index 2ce7deb9..f0ee127b 100644
+--- a/zig/src/families/nemochonk/cuda/layer.zig
++++ b/zig/src/families/nemochonk/cuda/layer.zig
+@@ -239,8 +239,15 @@ pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+                 .L = L,
+             });
+             const max_slots = @min(c.experts, pairs);
+-            try k.xpW1Rp4(s, sc.ref("lat_in"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_act"), max_slots, up_args, false);
+-            try k.xpW2Rp4(s, sc.ref("xp_act"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_out"), max_slots, dn_args, false);
++            if (rows <= 4) {
++                try k.xpW1Rp4(s, sc.ref("lat_in"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_act"), max_slots, up_args, true);
++                try k.xpW2Rp4(s, sc.ref("xp_act"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_out"), max_slots, dn_args, true);
++            } else {
++                try k.xpW1Rp4(s, sc.ref("lat_in"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_act"), max_slots, up_args, true);
++                try k.xpW1Rp8Gt4(s, sc.ref("lat_in"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_act"), max_slots, up_args);
++                try k.xpW2Rp4(s, sc.ref("xp_act"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_out"), max_slots, dn_args, true);
++                try k.xpW2Rp8Gt4(s, sc.ref("xp_act"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_out"), max_slots, dn_args);
++            }
+         } else {
+             const stride_bytes = @as(usize, sc.tiles_stride) * 16;
+             try k.routePlanBuckets(s, sc.ref("tids"), sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("where"), sc.ref("xp_tiles"), .{
+diff --git a/zig/src/families/nemochonk/cuda/round.zig b/zig/src/families/nemochonk/cuda/round.zig
+index 9e9e811d..ae86abc3 100644
+--- a/zig/src/families/nemochonk/cuda/round.zig
++++ b/zig/src/families/nemochonk/cuda/round.zig
+@@ -147,6 +147,7 @@ pub const Scratch = struct {
+     logits: DeviceBuffer,
+     argmax_part: DeviceBuffer,
+     tokens: DeviceBuffer,
++    sample_rows: DeviceBuffer,
+     lbf11_tmp_a: DeviceBuffer,
+     lbf11_tmp_b: DeviceBuffer,
+ 
+@@ -163,6 +164,7 @@ pub const Scratch = struct {
+     h_mtp_mrows: HostBuffer,
+     h_tokens: HostBuffer,
+     h_draft_top4: HostBuffer,
++    h_sample_rows: HostBuffer,
+ 
+     pub fn init(d: *const Driver, c: *const Config, rows_max: u32, max_ctx: u32) !Scratch {
+         const R: usize = rows_max;
+@@ -246,8 +248,9 @@ pub const Scratch = struct {
+             .{ "mtp_mrows", (R + 8) * @sizeOf(kernels.DsaRow) },
+             .{ "draft_top4", 16 * @sizeOf(kernels.DraftTop4Out) },
+             .{ "logits", @as(usize, logits_rows) * c.vocab * 4 },
+-            .{ "argmax_part", @max(@as(usize, logits_rows) * 2048 * 8, 2048 * 8) },
++            .{ "argmax_part", @max(@as(usize, logits_rows) * 2048 * 8, 65536) },
+             .{ "tokens", R * 4 },
++            .{ "sample_rows", @as(usize, logits_rows) * @sizeOf(kernels.SampleRow) },
+             .{ "lbf11_tmp_a", @as(usize, c.gdpQkvgDbDim()) * H * 2 },
+             .{ "lbf11_tmp_b", @as(usize, c.moe_inter) * H * 2 },
+         };
+@@ -291,6 +294,8 @@ pub const Scratch = struct {
+         errdefer s.h_tokens.free();
+         s.h_draft_top4 = try HostBuffer.alloc(d, 16 * @sizeOf(kernels.DraftTop4Out));
+         errdefer s.h_draft_top4.free();
++        s.h_sample_rows = try HostBuffer.alloc(d, @as(usize, logits_rows) * @sizeOf(kernels.SampleRow));
++        errdefer s.h_sample_rows.free();
+         s.s_moe = try cuda.Stream.init(d, true);
+         errdefer s.s_moe.deinit();
+         s.ev_fork = try cuda.Event.init(d, false);
+@@ -432,6 +437,7 @@ pub const Scratch = struct {
+         s.ev_join.deinit();
+         s.ev_fork.deinit();
+         s.s_moe.deinit();
++        s.h_sample_rows.free();
+         s.h_draft_top4.free();
+         s.h_tokens.free();
+         s.h_mtp_mrows.free();
 diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
 index c64ff2fb..c455d46d 100644
 --- a/zig/src/families/nemochonk/cuda/serve_engine.zig
