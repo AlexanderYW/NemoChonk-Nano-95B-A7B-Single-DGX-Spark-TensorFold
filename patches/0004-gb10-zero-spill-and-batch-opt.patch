@@ -1,0 +1,1276 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_dsa.cu b/zig/kernels/cuda/nemochonk/nc_dsa.cu
+index 547e0b29..be795a89 100644
+--- a/zig/kernels/cuda/nemochonk/nc_dsa.cu
++++ b/zig/kernels/cuda/nemochonk/nc_dsa.cu
+@@ -466,7 +466,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_direct(
+   }
+ }
+ 
+-// Split-K exact BF16 MQA attention (splits > 1): long-context decode & CUDA-graph friendly.
++// Split-K exact BF16 MQA attention (splits > 1): 4-key tiled vectorized loads, 0-ULP bit-exact.
+ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
+     const __nv_bfloat16* __restrict__ qkv,
+     const __nv_bfloat16* __restrict__ kv_cache,
+@@ -474,8 +474,8 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
+     const uint32_t* __restrict__ topk_idx,
+     float* __restrict__ partial,
+     DsaArgs a) {
+-  __shared__ float sk[HEAD_DIM];
+-  __shared__ float sv[HEAD_DIM];
++  __shared__ float sk[4][HEAD_DIM];
++  __shared__ float sv[4][HEAD_DIM];
+   const uint32_t split = blockIdx.x;
+   const uint32_t r = blockIdx.y;
+   const uint32_t t = threadIdx.x;
+@@ -508,42 +508,51 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_mqa_attend(
+   const uint64_t slot_base = static_cast<uint64_t>(mr.slot) * a.slot_keys;
+   const uint32_t* idx_row = topk_idx + static_cast<uint64_t>(r) * a.topk;
+ 
+-  for (uint32_t idx = k_beg; idx < k_end; ++idx) {
+-    const uint32_t key_pos = sparse ? idx_row[idx] : nc_tree_key(mr, idx);
+-    const __nv_bfloat16* kvp = kv_cache + (slot_base + key_pos) * 512u;
+-    sk[t] = __bfloat162float(__ldg(kvp + t));
+-    sv[t] = __bfloat162float(__ldg(kvp + 256u + t));
++  const uint32_t ki = t >> 6;
++  const uint32_t d0 = (t & 63u) << 2;
++  for (uint32_t idx0 = k_beg; idx0 < k_end; idx0 += 4u) {
++    const uint32_t nb = (k_end - idx0 < 4u) ? (k_end - idx0) : 4u;
++    if (ki < nb) {
++      const uint32_t key_pos = sparse ? idx_row[idx0 + ki] : nc_tree_key(mr, idx0 + ki);
++      const __nv_bfloat16* kvp = kv_cache + (slot_base + key_pos) * 512u;
++      const float4 kf = nc_bf16x4(__ldg(reinterpret_cast<const uint2*>(kvp + d0)));
++      const float4 vf = nc_bf16x4(__ldg(reinterpret_cast<const uint2*>(kvp + 256u + d0)));
++      sk[ki][d0 + 0u] = kf.x; sk[ki][d0 + 1u] = kf.y; sk[ki][d0 + 2u] = kf.z; sk[ki][d0 + 3u] = kf.w;
++      sv[ki][d0 + 0u] = vf.x; sv[ki][d0 + 1u] = vf.y; sv[ki][d0 + 2u] = vf.z; sv[ki][d0 + 3u] = vf.w;
++    }
+     __syncthreads();
+ 
+-    float s0 = 0.0f, s1 = 0.0f;
+-    float vv[8];
++    for (uint32_t jj = 0u; jj < nb; ++jj) {
++      float s0 = 0.0f, s1 = 0.0f;
++      float vv[8];
+ #pragma unroll
+-    for (int i = 0; i < 8; ++i) {
+-      const uint32_t d = lane * 8u + i;
+-      const float kd = sk[d];
+-      vv[i] = sv[d];
+-      s0 = fmaf(q0[i], kd, s0);
+-      s1 = fmaf(q1[i], kd, s1);
+-    }
+-    s0 = nc_warp_sum(s0);
+-    s1 = nc_warp_sum(s1);
+-
+-    const float nm0 = fmaxf(m0, s0);
+-    const float e_old0 = (m0 == -INFINITY) ? 0.0f : expf(m0 - nm0);
+-    const float e_new0 = expf(s0 - nm0);
+-    l0 = fmaf(l0, e_old0, e_new0);
+-    m0 = nm0;
++      for (int i = 0; i < 8; ++i) {
++        const uint32_t d = lane * 8u + i;
++        const float kd = sk[jj][d];
++        vv[i] = sv[jj][d];
++        s0 = fmaf(q0[i], kd, s0);
++        s1 = fmaf(q1[i], kd, s1);
++      }
++      s0 = nc_warp_sum(s0);
++      s1 = nc_warp_sum(s1);
++
++      const float nm0 = fmaxf(m0, s0);
++      const float e_old0 = (m0 == -INFINITY) ? 0.0f : expf(m0 - nm0);
++      const float e_new0 = expf(s0 - nm0);
++      l0 = fmaf(l0, e_old0, e_new0);
++      m0 = nm0;
+ #pragma unroll
+-    for (int i = 0; i < 8; ++i) acc0[i] = fmaf(acc0[i], e_old0, e_new0 * vv[i]);
++      for (int i = 0; i < 8; ++i) acc0[i] = fmaf(acc0[i], e_old0, e_new0 * vv[i]);
+ 
+-    const float nm1 = fmaxf(m1, s1);
+-    const float e_old1 = (m1 == -INFINITY) ? 0.0f : expf(m1 - nm1);
+-    const float e_new1 = expf(s1 - nm1);
+-    l1 = fmaf(l1, e_old1, e_new1);
+-    m1 = nm1;
++      const float nm1 = fmaxf(m1, s1);
++      const float e_old1 = (m1 == -INFINITY) ? 0.0f : expf(m1 - nm1);
++      const float e_new1 = expf(s1 - nm1);
++      l1 = fmaf(l1, e_old1, e_new1);
++      m1 = nm1;
+ #pragma unroll
+-    for (int i = 0; i < 8; ++i) acc1[i] = fmaf(acc1[i], e_old1, e_new1 * vv[i]);
+-    __syncthreads();
++      for (int i = 0; i < 8; ++i) acc1[i] = fmaf(acc1[i], e_old1, e_new1 * vv[i]);
++    }
++    if (idx0 + 4u < k_end) __syncthreads();
+   }
+ 
+   const uint64_t p_stride = HEAD_DIM + 2u;
+diff --git a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+index 78d3db04..cd582196 100644
+--- a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+@@ -233,6 +233,109 @@ __device__ __forceinline__ void nc_w2_kmaj_run(
+   }
+ }
+ 
++// Single-pass sparse K-major W2StripeK32 core for hot experts (5 <= rn <= 8): 0-ULP bit-exact!
++__device__ __forceinline__ void nc_w2_kmaj_run8(
++    const __nv_bfloat16* __restrict__ act_base,
++    ExpertPtrs w,
++    __nv_bfloat16* __restrict__ xout,
++    float (&sm_red)[4][64],
++    uint32_t K,
++    uint32_t N,
++    uint32_t first_r0,
++    uint32_t rn,
++    uint32_t nt,
++    uint32_t sg,
++    uint32_t lane) {
++  float acc0[8], acc1[8];
++#pragma unroll
++  for (int r = 0; r < 8; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
++
++  const uint32_t groups = K >> 5;
++  const uint32_t g_beg = (groups * sg) >> 2;
++  const uint32_t g_end = (groups * (sg + 1u)) >> 2;
++  const uint32_t n_tiles = N >> 6;
++
++  for (uint32_t g = g_beg; g < g_end; ++g) {
++    float xv[8];
++    uint32_t any_nz = 0u;
++#pragma unroll
++    for (int r = 0; r < 8; ++r) {
++      if (static_cast<uint32_t>(r) < rn) {
++        const uint16_t raw = *reinterpret_cast<const uint16_t*>(
++            act_base + static_cast<uint64_t>(r) * K + (g << 5) + lane);
++        any_nz |= (raw & 0x7FFFu);
++        xv[r] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
++      } else {
++        xv[r] = 0.0f;
++      }
++    }
++    uint32_t nz_mask = __ballot_sync(0xFFFFFFFFu, any_nz != 0u);
++    if (nz_mask == 0u) continue;
++
++    const uint64_t tile_idx = static_cast<uint64_t>(g) * n_tiles + nt;
++    const uint16_t sc_pair = __ldg(reinterpret_cast<const uint16_t*>(w.w2s + tile_idx * 64u) + lane);
++    const float sc0 = nc_e8m0_fp4(static_cast<uint8_t>(sc_pair & 0xFFu));
++    const float sc1 = nc_e8m0_fp4(static_cast<uint8_t>(sc_pair >> 8));
++
++    float g0[8], g1[8];
++#pragma unroll
++    for (int r = 0; r < 8; ++r) { g0[r] = 0.0f; g1[r] = 0.0f; }
++
++    const uint8_t* wp_grp = w.w2p + tile_idx * 1024u;
++    while (nz_mask != 0u) {
++      const uint32_t j0 = static_cast<uint32_t>(__ffs(static_cast<int>(nz_mask)) - 1);
++      nz_mask &= (nz_mask - 1u);
++      if (nz_mask != 0u) {
++        const uint32_t j1 = static_cast<uint32_t>(__ffs(static_cast<int>(nz_mask)) - 1);
++        nz_mask &= (nz_mask - 1u);
++        const uint8_t wb0 = __ldg(wp_grp + (j0 << 5) + lane);
++        const uint8_t wb1 = __ldg(wp_grp + (j1 << 5) + lane);
++        const float2 f0 = nc_fp4_pair(wb0);
++        const float2 f1 = nc_fp4_pair(wb1);
++#pragma unroll
++        for (int r = 0; r < 8; ++r) {
++          const float x0 = __shfl_sync(0xFFFFFFFFu, xv[r], static_cast<int>(j0));
++          const float x1 = __shfl_sync(0xFFFFFFFFu, xv[r], static_cast<int>(j1));
++          g0[r] = fmaf(x0, f0.x, g0[r]); g1[r] = fmaf(x0, f0.y, g1[r]);
++          g0[r] = fmaf(x1, f1.x, g0[r]); g1[r] = fmaf(x1, f1.y, g1[r]);
++        }
++      } else {
++        const uint8_t wb0 = __ldg(wp_grp + (j0 << 5) + lane);
++        const float2 f0 = nc_fp4_pair(wb0);
++#pragma unroll
++        for (int r = 0; r < 8; ++r) {
++          const float x0 = __shfl_sync(0xFFFFFFFFu, xv[r], static_cast<int>(j0));
++          g0[r] = fmaf(x0, f0.x, g0[r]); g1[r] = fmaf(x0, f0.y, g1[r]);
++        }
++      }
++    }
++#pragma unroll
++    for (int r = 0; r < 8; ++r) {
++      acc0[r] = fmaf(g0[r], sc0, acc0[r]);
++      acc1[r] = fmaf(g1[r], sc1, acc1[r]);
++    }
++  }
++
++#pragma unroll
++  for (int r = 0; r < 8; ++r) {
++    if (static_cast<uint32_t>(r) < rn) {
++      sm_red[sg][2u * lane + 0u] = acc0[r];
++      sm_red[sg][2u * lane + 1u] = acc1[r];
++      __syncthreads();
++      if (sg == 0u) {
++        const float v0 = (sm_red[0][2u * lane + 0u] + sm_red[1][2u * lane + 0u])
++                       + (sm_red[2][2u * lane + 0u] + sm_red[3][2u * lane + 0u]);
++        const float v1 = (sm_red[0][2u * lane + 1u] + sm_red[1][2u * lane + 1u])
++                       + (sm_red[2][2u * lane + 1u] + sm_red[3][2u * lane + 1u]);
++        const uint64_t base = static_cast<uint64_t>(first_r0 + static_cast<uint32_t>(r)) * N + nt * 64u;
++        xout[base + 2u * lane + 0u] = __float2bfloat16(v0);
++        xout[base + 2u * lane + 1u] = __float2bfloat16(v1);
++      }
++      if (static_cast<uint32_t>(r) + 1u < rn) __syncthreads();
++    }
++  }
++}
++
+ // Single-token sparse W2StripeK32 MXFP4 w2: 64 outputs/block (4 split-K warps). Grid: (N/64, topk, 1).
+ extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_r1(
+     const __nv_bfloat16* __restrict__ act,
+@@ -310,7 +413,7 @@ extern "C" __global__ void __launch_bounds__(512) nc_route_plan(
+     uint4* __restrict__ tiles,
+     PlanArgs a) {
+   __shared__ uint32_t count[512], cursor[512], start[512];
+-  __shared__ uint32_t part_n[16], part_s[16], part_t[16];
++  __shared__ uint32_t part_n[16], part_s[16], part_t[16], part_g[16];
+   const uint32_t t = threadIdx.x;
+   const uint32_t sg = t >> 5;
+   const uint32_t lane = t & 31u;
+@@ -326,21 +429,25 @@ extern "C" __global__ void __launch_bounds__(512) nc_route_plan(
+ 
+   const uint32_t n = (t < a.experts) ? count[t] : 0u;
+   const uint32_t nt_e = (n + XP_TM - 1u) / XP_TM;
++  const uint32_t is_gt4 = (n > 4u) ? 1u : 0u;
+   const uint32_t before_n = nc_warp_excl_scan(n, lane);
+   const uint32_t before_s = nc_warp_excl_scan(n > 0u ? 1u : 0u, lane);
+   const uint32_t before_t = nc_warp_excl_scan(nt_e, lane);
++  const uint32_t before_g = nc_warp_excl_scan(is_gt4, lane);
+   if (lane == 31u) {
+     part_n[sg] = before_n + n;
+     part_s[sg] = before_s + (n > 0u ? 1u : 0u);
+     part_t[sg] = before_t + nt_e;
++    part_g[sg] = before_g + is_gt4;
+   }
+   __syncthreads();
+ 
+-  uint32_t base_n = 0u, base_s = 0u, base_t = 0u;
++  uint32_t base_n = 0u, base_s = 0u, base_t = 0u, base_g = 0u;
+   for (uint32_t g = 0u; g < sg; ++g) {
+     base_n += part_n[g];
+     base_s += part_s[g];
+     base_t += part_t[g];
++    base_g += part_g[g];
+   }
+   const uint32_t s_off = base_n + before_n;
+   if (t < a.experts) start[t] = s_off;
+@@ -349,6 +456,13 @@ extern "C" __global__ void __launch_bounds__(512) nc_route_plan(
+     slots[3u * sidx + 0u] = t;
+     slots[3u * sidx + 1u] = s_off;
+     slots[3u * sidx + 2u] = n;
++    if (is_gt4 != 0u) {
++      const uint32_t gidx = base_g + before_g;
++      uint32_t* gt4_slots = slots + 3u * a.experts;
++      gt4_slots[3u * gidx + 0u] = t;
++      gt4_slots[3u * gidx + 1u] = s_off;
++      gt4_slots[3u * gidx + 2u] = n;
++    }
+     const uint32_t t0 = base_t + before_t;
+     for (uint32_t ti = 0u; ti < nt_e; ++ti) {
+       const uint32_t r0 = ti * XP_TM;
+@@ -357,10 +471,11 @@ extern "C" __global__ void __launch_bounds__(512) nc_route_plan(
+     }
+   }
+   if (t == 511u) {
+-    uint32_t total_s = 0u, total_t = 0u;
+-    for (uint32_t g = 0u; g < 16u; ++g) { total_s += part_s[g]; total_t += part_t[g]; }
++    uint32_t total_s = 0u, total_t = 0u, total_g = 0u;
++    for (uint32_t g = 0u; g < 16u; ++g) { total_s += part_s[g]; total_t += part_t[g]; total_g += part_g[g]; }
+     nslots[0] = total_s;
+     nslots[1] = total_t;
++    nslots[2] = total_g;
+   }
+   __syncthreads();
+ 
+@@ -483,12 +598,12 @@ __device__ __forceinline__ void nc_xp_w1_rp4_impl(
+   }
+ }
+ 
+-// Hot-expert MXFP4 w1 for count >= 5: 8 tokens per single weight pass (1 row/8-lane group = <=56 regs, 0 spill!).
++// Hot-expert MXFP4 w1 for count >= 5: compacted gt4 slots (nslots[2]), 8 tokens per single weight pass.
+ extern "C" __global__ void __launch_bounds__(128) nc_xp_w1_rp8_gt4(
+     const __nv_bfloat16* __restrict__ X, const ExpertPtrs* __restrict__ table,
+     const uint32_t* __restrict__ slots, const uint32_t* __restrict__ nslots,
+     const uint32_t* __restrict__ pairs, __nv_bfloat16* __restrict__ act, XpArgs a) {
+-  if (blockIdx.y >= nslots[0]) return;
++  if (blockIdx.y >= nslots[2]) return;
+   const uint32_t count = slots[3u * blockIdx.y + 2u];
+   if (count <= 4u) return;
+   __shared__ uint4 sm_x[8][96];
+@@ -599,16 +714,25 @@ __device__ __forceinline__ void nc_xp_w2_rp4_impl(
+   const uint32_t first = slots[3u * blockIdx.y + 1u];
+   const ExpertPtrs w = table[e];
+ 
+-  for (uint32_t r0 = 0; r0 < count; r0 += 4u) {
+-    const uint32_t rem = count - r0;
+-    const uint32_t rn = rem < 4u ? rem : 4u;
+-    const __nv_bfloat16* ab = act + static_cast<uint64_t>(first + r0) * a.K;
+-    if (rn == 1u) nc_w2_kmaj_run<1>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
+-    else if (rn == 2u) nc_w2_kmaj_run<2>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
+-    else if (rn == 3u) nc_w2_kmaj_run<3>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
+-    else nc_w2_kmaj_run<4>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
+-    if constexpr (MAX_M > 0u) break;
+-    if (r0 + 4u < count) __syncthreads();
++  if constexpr (MAX_M > 0u) {
++    const __nv_bfloat16* ab = act + static_cast<uint64_t>(first) * a.K;
++    if (count == 1u) nc_w2_kmaj_run<1>(ab, w, xout, sm_red, a.K, a.N, first, nt, sg, lane);
++    else if (count == 2u) nc_w2_kmaj_run<2>(ab, w, xout, sm_red, a.K, a.N, first, nt, sg, lane);
++    else if (count == 3u) nc_w2_kmaj_run<3>(ab, w, xout, sm_red, a.K, a.N, first, nt, sg, lane);
++    else nc_w2_kmaj_run<4>(ab, w, xout, sm_red, a.K, a.N, first, nt, sg, lane);
++  } else {
++    for (uint32_t r0 = 0; r0 < count; ) {
++      const uint32_t rem = count - r0;
++      const uint32_t rn = (rem >= 5u) ? (rem < 8u ? rem : 8u) : rem;
++      const __nv_bfloat16* ab = act + static_cast<uint64_t>(first + r0) * a.K;
++      if (rn == 1u) nc_w2_kmaj_run<1>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
++      else if (rn == 2u) nc_w2_kmaj_run<2>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
++      else if (rn == 3u) nc_w2_kmaj_run<3>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
++      else if (rn == 4u) nc_w2_kmaj_run<4>(ab, w, xout, sm_red, a.K, a.N, first + r0, nt, sg, lane);
++      else nc_w2_kmaj_run8(ab, w, xout, sm_red, a.K, a.N, first + r0, rn, nt, sg, lane);
++      r0 += rn;
++      if (r0 < count) __syncthreads();
++    }
+   }
+ }
+ 
+@@ -622,7 +746,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_rp8_gt4(
+   nc_xp_w2_rp4_impl<0u>(act, table, slots, nslots, pairs, xout, a);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(128) nc_xp_w2_rp4(
++extern "C" __global__ void __launch_bounds__(128, 6) nc_xp_w2_rp4(
+     const __nv_bfloat16* __restrict__ act, const ExpertPtrs* __restrict__ table,
+     const uint32_t* __restrict__ slots, const uint32_t* __restrict__ nslots,
+     const uint32_t* __restrict__ pairs, __nv_bfloat16* __restrict__ xout, XpArgs a) {
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
+index 33a58850..6c34c667 100644
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_gemv.cu
+@@ -1,20 +1,15 @@
+ // Bit-exact LBF11 (11.3-bit lossless BF16) roofline GEMV (r=1,2,3,4,5,8), fused Gate+Down, and fused LM-head argmax.
+ #include "nc_dense_common.cuh"
+ 
+-// Decode 8 bit-exact BF16 weights for this lane inside a 256-weight LBF11 block directly into FP32 registers.
+-__device__ __forceinline__ void nc_lbf11_decode8(
+-    const uint8_t* __restrict__ sm,
+-    const uint32_t* __restrict__ bp,
+-    const uint32_t* __restrict__ esc_off,
+-    const uint8_t* __restrict__ esc,
+-    uint64_t blk,
++// Decode 8 bit-exact BF16 weights from prefetched sm2/my_bp/ep directly into FP32 registers.
++__device__ __forceinline__ void nc_lbf11_decode8_from(
++    uint2 sm2,
++    uint32_t my_bp,
++    const uint8_t* ep,
+     uint32_t lane,
+     uint32_t lane_mask,
+     uint32_t e_base,
+     float (&w)[8]) {
+-  const uint2 sm2 = __ldg(reinterpret_cast<const uint2*>(sm + blk * 256u + lane * 8u));
+-  const uint32_t my_bp = (lane < 24u) ? __ldg(bp + blk * 24u + lane) : 0u;
+-  const uint8_t* ep = esc + __ldg(esc_off + blk);
+ #pragma unroll
+   for (uint32_t e = 0u; e < 8u; ++e) {
+     const uint32_t b0 = __shfl_sync(0xFFFFFFFFu, my_bp, e * 3u + 0u);
+@@ -33,6 +28,23 @@ __device__ __forceinline__ void nc_lbf11_decode8(
+   }
+ }
+ 
++// Decode 8 bit-exact BF16 weights for this lane inside a 256-weight LBF11 block directly into FP32 registers.
++__device__ __forceinline__ void nc_lbf11_decode8(
++    const uint8_t* __restrict__ sm,
++    const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ esc_off,
++    const uint8_t* __restrict__ esc,
++    uint64_t blk,
++    uint32_t lane,
++    uint32_t lane_mask,
++    uint32_t e_base,
++    float (&w)[8]) {
++  const uint2 sm2 = __ldg(reinterpret_cast<const uint2*>(sm + blk * 256u + lane * 8u));
++  const uint32_t my_bp = (lane < 24u) ? __ldg(bp + blk * 24u + lane) : 0u;
++  const uint8_t* ep = esc + __ldg(esc_off + blk);
++  nc_lbf11_decode8_from(sm2, my_bp, ep, lane, lane_mask, e_base, w);
++}
++
+ __device__ __forceinline__ float nc_lbf11_dot8_f(float4 x0, float4 x1, const float (&w)[8], float acc) {
+   acc = fmaf(x0.x, w[0], acc);
+   acc = fmaf(x0.y, w[1], acc);
+@@ -114,13 +126,9 @@ __device__ __forceinline__ void nc_lbf11_gemv_2rw_impl(
+   const uint32_t G = a.K >> 8;
+   const uint64_t b0_base = static_cast<uint64_t>(n0) * G;
+   const uint64_t b1_base = static_cast<uint64_t>(h1 ? (n0 + 1u) : n0) * G;
++  const uint4* xp_base = reinterpret_cast<const uint4*>(X);
++  const uint64_t x_stride_u4 = static_cast<uint64_t>(a.x_stride) >> 3;
+   for (uint32_t r0 = 0; r0 < a.rows; r0 += RB) {
+-    const uint4* xp[RB];
+-#pragma unroll
+-    for (int r = 0; r < RB; ++r) {
+-      const uint32_t rr = (r0 + static_cast<uint32_t>(r) < a.rows) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
+-      xp[r] = reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(rr) * a.x_stride);
+-    }
+     float a0[RB], a1[RB];
+ #pragma unroll
+     for (int r = 0; r < RB; ++r) { a0[r] = 0.0f; a1[r] = 0.0f; }
+@@ -128,9 +136,11 @@ __device__ __forceinline__ void nc_lbf11_gemv_2rw_impl(
+       float w0[8], w1[8];
+       nc_lbf11_decode8(sm, bp, esc_off, esc, b0_base + g, lane, lane_mask, e_base, w0);
+       if (h1) nc_lbf11_decode8(sm, bp, esc_off, esc, b1_base + g, lane, lane_mask, e_base, w1);
++      const uint32_t col = g * 32u + lane;
+ #pragma unroll
+       for (int r = 0; r < RB; ++r) {
+-        const uint4 xv = __ldg(xp[r] + g * 32u + lane);
++        const uint32_t rr = (r0 + static_cast<uint32_t>(r) < a.rows) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
++        const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * x_stride_u4 + col);
+         const float4 x0 = nc_bf16x4(make_uint2(xv.x, xv.y));
+         const float4 x1 = nc_bf16x4(make_uint2(xv.z, xv.w));
+         a0[r] = nc_lbf11_dot8_f(x0, x1, w0, a0[r]);
+@@ -239,7 +249,7 @@ NC_LBF11_2RW_DEF(nc_lbf11_gemv_f32_r2, float, 2) NC_LBF11_2RW_DEF(nc_lbf11_gemv_
+ NC_LBF11_2RW_DEF(nc_lbf11_gemv_f32_r4, float, 4) NC_LBF11_2RW_DEF(nc_lbf11_gemv_f32_r5, float, 5)
+ 
+ #define NC_LBF11_1RW_DEF(SYM, T, RB) \
+-  extern "C" __global__ void __launch_bounds__(128) SYM( \
++  extern "C" __global__ void __launch_bounds__(128, 8) SYM( \
+       const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp, \
+       const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, T* __restrict__ Y, \
+       DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<T, RB>(X, sm, bp, eo, esc, Y, a, e_base); }
+@@ -250,22 +260,32 @@ NC_LBF11_1RW_DEF(nc_lbf11_gemv1_f32_r1, float, 1) NC_LBF11_1RW_DEF(nc_lbf11_gemv
+ NC_LBF11_1RW_DEF(nc_lbf11_gemv1_f32_r3, float, 3) NC_LBF11_1RW_DEF(nc_lbf11_gemv1_f32_r4, float, 4)
+ NC_LBF11_1RW_DEF(nc_lbf11_gemv1_f32_r5, float, 5)
+ 
+-extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gemv_bf16_r8(
++extern "C" __global__ void __launch_bounds__(128, 6) nc_lbf11_gemv_bf16_r8(
+     const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
+     DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<__nv_bfloat16, 8>(X, sm, bp, eo, esc, Y, a, e_base); }
+ 
+-extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gemv_f32_r8(
++extern "C" __global__ void __launch_bounds__(128, 6) nc_lbf11_gemv_f32_r8(
+     const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, float* __restrict__ Y,
+     DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<float, 8>(X, sm, bp, eo, esc, Y, a, e_base); }
+ 
++extern "C" __global__ void __launch_bounds__(128, 5) nc_lbf11_gemv_bf16_r12(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
++    DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<__nv_bfloat16, 12>(X, sm, bp, eo, esc, Y, a, e_base); }
++
++extern "C" __global__ void __launch_bounds__(128, 5) nc_lbf11_gemv_f32_r12(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, float* __restrict__ Y,
++    DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<float, 12>(X, sm, bp, eo, esc, Y, a, e_base); }
++
+ extern "C" __global__ void __launch_bounds__(128, 5) nc_lbf11_gemv_bf16_r16(
+     const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y,
+     DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<__nv_bfloat16, 16>(X, sm, bp, eo, esc, Y, a, e_base); }
+ 
+-extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gemv_f32_r16(
++extern "C" __global__ void __launch_bounds__(128, 4) nc_lbf11_gemv_f32_r16(
+     const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, float* __restrict__ Y,
+     DenseArgs a, uint32_t e_base) { nc_lbf11_gemv_1rw_impl<float, 16>(X, sm, bp, eo, esc, Y, a, e_base); }
+@@ -362,7 +382,8 @@ __device__ __forceinline__ void nc_lbf11_gd_impl(
+ NC_LBF11_GD_DEF(nc_lbf11_gate_down_r1, 1) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r2, 2) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r3, 3)
+ NC_LBF11_GD_DEF(nc_lbf11_gate_down_r4, 4) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r5, 5) NC_LBF11_GD_DEF(nc_lbf11_gate_down_r8, 8)
+ 
+-extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gate_down_r16(
++template <int RB>
++__device__ __forceinline__ void nc_lbf11_gd_1rw_impl(
+     const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
+     const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
+     float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
+@@ -378,23 +399,23 @@ extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gate_down_r16(
+   const uint64_t b_base = static_cast<uint64_t>(n) * G;
+   const uint4* xp_base = reinterpret_cast<const uint4*>(X);
+   const uint64_t k_u4 = static_cast<uint64_t>(a.K) >> 3;
+-  for (uint32_t r0 = 0; r0 < a.rows; r0 += 16u) {
+-    float acc[16];
++  for (uint32_t r0 = 0; r0 < a.rows; r0 += static_cast<uint32_t>(RB)) {
++    float acc[RB];
+ #pragma unroll
+-    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
++    for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+     for (uint32_t g = 0u; g < G; ++g) {
+       float w[8];
+       nc_lbf11_decode8(sm, bp, eo, esc, b_base + g, lane, lane_mask, e_base, w);
+       const uint32_t col = g * 32u + lane;
+ #pragma unroll
+-      for (int r = 0; r < 16; ++r) {
++      for (int r = 0; r < RB; ++r) {
+         const uint32_t rr = (r0 + static_cast<uint32_t>(r) < a.rows) ? (r0 + static_cast<uint32_t>(r)) : (a.rows - 1u);
+         const uint4 xv = __ldg(xp_base + static_cast<uint64_t>(rr) * k_u4 + col);
+         acc[r] = nc_lbf11_dot8_f(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
+       }
+     }
+ #pragma unroll
+-    for (int r = 0; r < 16; ++r) {
++    for (int r = 0; r < RB; ++r) {
+       const float v = nc_warp_sum(acc[r]);
+       if (lane == 0u && r0 + static_cast<uint32_t>(r) < a.rows) {
+         nc_lbf11_gd_store(Y_gate, Y_down, a, r0 + static_cast<uint32_t>(r), n, v);
+@@ -403,6 +424,18 @@ extern "C" __global__ void __launch_bounds__(128) nc_lbf11_gate_down_r16(
+   }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128, 5) nc_lbf11_gate_down_r12(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
++    float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
++    GateDownArgs a, uint32_t e_base) { nc_lbf11_gd_1rw_impl<12>(X, sm, bp, eo, esc, Y_gate, Y_down, a, e_base); }
++
++extern "C" __global__ void __launch_bounds__(128, 4) nc_lbf11_gate_down_r16(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc,
++    float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down,
++    GateDownArgs a, uint32_t e_base) { nc_lbf11_gd_1rw_impl<16>(X, sm, bp, eo, esc, Y_gate, Y_down, a, e_base); }
++
+ // Exact fused LBF11 LM-head + argmax (r=1, K <= 4096) with optional ASCII_32K draft-to-vocab LUT.
+ struct ArgmaxPartOut {
+   float val;
+@@ -413,7 +446,7 @@ __device__ __forceinline__ bool nc_lbf11_better(float v, uint32_t i, float bv, u
+   return (v > bv) || (v == bv && i < bi);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(128) nc_lbf11_lmhead_argmax_r1(
++extern "C" __global__ void __launch_bounds__(128, 8) nc_lbf11_lmhead_argmax_r1(
+     const __nv_bfloat16* __restrict__ X,
+     const uint8_t* __restrict__ sm,
+     const uint32_t* __restrict__ bp,
+@@ -447,16 +480,30 @@ extern "C" __global__ void __launch_bounds__(128) nc_lbf11_lmhead_argmax_r1(
+     const uint64_t b0_base = static_cast<uint64_t>(n0) * G;
+     const uint64_t b1_base = static_cast<uint64_t>(h1 ? n1 : n0) * G;
+     float acc0 = 0.0f, acc1 = 0.0f;
++    uint2 sm2_0 = __ldg(reinterpret_cast<const uint2*>(sm + b0_base * 256u + lane * 8u));
++    uint32_t bp_0 = (lane < 24u) ? __ldg(bp + b0_base * 24u + lane) : 0u;
++    uint32_t eo_0 = __ldg(esc_off + b0_base);
+     for (uint32_t g = 0u; g < G; ++g) {
++      uint2 sm2_1; uint32_t bp_1 = 0u, eo_1 = 0u;
++      if (h1) {
++        sm2_1 = __ldg(reinterpret_cast<const uint2*>(sm + (b1_base + g) * 256u + lane * 8u));
++        bp_1 = (lane < 24u) ? __ldg(bp + (b1_base + g) * 24u + lane) : 0u;
++        eo_1 = __ldg(esc_off + b1_base + g);
++      }
+       const uint4 xv = __ldg(xq + g * 32u + lane);
+       const float4 x0 = nc_bf16x4(make_uint2(xv.x, xv.y));
+       const float4 x1 = nc_bf16x4(make_uint2(xv.z, xv.w));
+       float w0[8];
+-      nc_lbf11_decode8(sm, bp, esc_off, esc, b0_base + g, lane, lane_mask, e_base, w0);
++      nc_lbf11_decode8_from(sm2_0, bp_0, esc + eo_0, lane, lane_mask, e_base, w0);
+       acc0 = nc_lbf11_dot8_f(x0, x1, w0, acc0);
++      if (g + 1u < G) {
++        sm2_0 = __ldg(reinterpret_cast<const uint2*>(sm + (b0_base + g + 1u) * 256u + lane * 8u));
++        bp_0 = (lane < 24u) ? __ldg(bp + (b0_base + g + 1u) * 24u + lane) : 0u;
++        eo_0 = __ldg(esc_off + b0_base + g + 1u);
++      }
+       if (h1) {
+         float w1[8];
+-        nc_lbf11_decode8(sm, bp, esc_off, esc, b1_base + g, lane, lane_mask, e_base, w1);
++        nc_lbf11_decode8_from(sm2_1, bp_1, esc + eo_1, lane, lane_mask, e_base, w1);
+         acc1 = nc_lbf11_dot8_f(x0, x1, w1, acc1);
+       }
+     }
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+index ac0aa6ad..8ea6c350 100644
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+@@ -136,18 +136,21 @@ __device__ __forceinline__ void nc_lbf11_sk_gemv_impl(
+   }
+ }
+ 
+-#define NC_LBF11_SK_DEF(SYM, SK, RB) \
+-  extern "C" __global__ void __launch_bounds__(SK * 32) SYM( \
++#define NC_LBF11_SK_DEF(SYM, SK, RB, MIN_BLK) \
++  extern "C" __global__ void __launch_bounds__(SK * 32, MIN_BLK) SYM( \
+       const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp, \
+       const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, __nv_bfloat16* __restrict__ Y, \
+       DenseArgs a, uint32_t e_base) { nc_lbf11_sk_gemv_impl<__nv_bfloat16, RB, SK>(X, sm, bp, eo, esc, Y, a, e_base); }
+ 
+-NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r1, 2, 1) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r2, 2, 2) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r3, 2, 3)
+-NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r4, 2, 4) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r5, 2, 5) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r8, 2, 8) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r16, 2, 16)
+-NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r1, 3, 1) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r2, 3, 2) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r3, 3, 3)
+-NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r4, 3, 4) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r5, 3, 5) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r8, 3, 8) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r16, 3, 16)
+-NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r1, 4, 1) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r2, 4, 2) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r3, 4, 3)
+-NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r4, 4, 4) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r5, 4, 5) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r8, 4, 8) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r16, 4, 16)
++NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r1, 2, 1, 16) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r2, 2, 2, 16) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r3, 2, 3, 16)
++NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r4, 2, 4, 16) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r5, 2, 5, 16) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r8, 2, 8, 12)
++NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r12, 2, 12, 10) NC_LBF11_SK_DEF(nc_lbf11_sk2_bf16_r16, 2, 16, 10)
++NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r1, 3, 1, 10) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r2, 3, 2, 10) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r3, 3, 3, 10)
++NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r4, 3, 4, 10) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r5, 3, 5, 10) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r8, 3, 8, 8)
++NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r12, 3, 12, 6) NC_LBF11_SK_DEF(nc_lbf11_sk3_bf16_r16, 3, 16, 5)
++NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r1, 4, 1, 8) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r2, 4, 2, 8) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r3, 4, 3, 8)
++NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r4, 4, 4, 8) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r5, 4, 5, 8) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r8, 4, 8, 6)
++NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r12, 4, 12, 5) NC_LBF11_SK_DEF(nc_lbf11_sk4_bf16_r16, 4, 16, 5)
+ 
+ // 2. INTRA-BLOCK SPLIT-K=4 FUSED GATE[512] + DOWN_PROJ[768] (1280 blocks x 128 th = 8x parallelism!).
+ template <int RB>
+@@ -207,15 +210,16 @@ __device__ __forceinline__ void nc_lbf11_sk4_gd_impl(
+   }
+ }
+ 
+-#define NC_LBF11_SK4_GD(SYM, RB) \
+-  extern "C" __global__ void __launch_bounds__(128) SYM( \
++#define NC_LBF11_SK4_GD(SYM, RB, MIN_BLK) \
++  extern "C" __global__ void __launch_bounds__(128, MIN_BLK) SYM( \
+       const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp, \
+       const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, \
+       float* __restrict__ Y_gate, __nv_bfloat16* __restrict__ Y_down, \
+       GateDownArgs a, uint32_t e_base) { nc_lbf11_sk4_gd_impl<RB>(X, sm, bp, eo, esc, Y_gate, Y_down, a, e_base); }
+ 
+-NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r1, 1) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r2, 2) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r3, 3)
+-NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r4, 4) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r5, 5) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r8, 8) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r16, 16)
++NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r1, 1, 8) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r2, 2, 8) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r3, 3, 8)
++NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r4, 4, 8) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r5, 5, 8) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r8, 8, 6)
++NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r12, 12, 5) NC_LBF11_SK4_GD(nc_lbf11_sk4_gd_r16, 16, 4)
+ 
+ __device__ __forceinline__ uint32_t nc_swiz256(uint32_t row, uint32_t c8) {
+   return (row << 5) | (c8 ^ (row & 7u));
+@@ -532,7 +536,7 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+       float acc[RB];
+ #pragma unroll
+       for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+-      if constexpr (RB == 8) {
++      if constexpr (RB <= 5) {
+         uint2 sm2_c = __ldg(reinterpret_cast<const uint2*>(sm + b_base * 256u + lane * 8u));
+         uint32_t bp_c = (lane < 24u) ? __ldg(bp + b_base * 24u + lane) : 0u;
+         uint32_t eo_c = __ldg(esc_off + b_base);
+@@ -589,13 +593,14 @@ __device__ __forceinline__ void nc_lbf11_lmhead_reg_impl(
+   }
+ }
+ 
+-#define NC_LBF11_LMH_REG(SYM, RB) \
+-  extern "C" __global__ void __launch_bounds__(128) SYM( \
++#define NC_LBF11_LMH_REG(SYM, RB, MIN_BLK) \
++  extern "C" __global__ void __launch_bounds__(128, MIN_BLK) SYM( \
+       const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp, \
+       const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, const uint32_t* __restrict__ lut, \
+       ArgmaxPartOut* __restrict__ parts, DenseArgs a, uint32_t e_base, uint32_t row_off, \
+       uint32_t part_off, uint32_t total_parts) { \
+     nc_lbf11_lmhead_reg_impl<RB>(X, sm, bp, eo, esc, lut, parts, a, e_base, row_off, part_off, total_parts); }
+ 
+-NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r2, 2) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r3, 3) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r4, 4)
+-NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r5, 5) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r8, 8) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r16, 16)
++NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r2, 2, 8) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r3, 3, 8) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r4, 4, 8)
++NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r5, 5, 6) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r8, 8, 6)
++NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r12, 12, 5) NC_LBF11_LMH_REG(nc_lbf11_lmhead_reg_r16, 16, 4)
+diff --git a/zig/kernels/cuda/nemochonk/nc_route.cu b/zig/kernels/cuda/nemochonk/nc_route.cu
+index c5dc803a..328de777 100644
+--- a/zig/kernels/cuda/nemochonk/nc_route.cu
++++ b/zig/kernels/cuda/nemochonk/nc_route.cu
+@@ -543,3 +543,19 @@ extern "C" __global__ void __launch_bounds__(1024) nc_df2_tree_walk(
+   }
+   if (t == 0u) parents_out[15] = static_cast<int32_t>(emitted);
+ }
++
++// Vectorized BF16 row gather: dst[r, 0..D) = src[row_idx[r], 0..D). Grid: (n_rows, 1, 1), Block: (256, 1, 1).
++extern "C" __global__ void __launch_bounds__(256) nc_gather_bf16_rows(
++    const __nv_bfloat16* __restrict__ src,
++    const uint32_t* __restrict__ row_idx,
++    __nv_bfloat16* __restrict__ dst,
++    uint32_t n_rows,
++    uint32_t D) {
++  const uint32_t r = blockIdx.x;
++  if (r >= n_rows) return;
++  const uint32_t s_row = row_idx[r];
++  const uint32_t D8 = D >> 3;
++  const uint4* sp = reinterpret_cast<const uint4*>(src + static_cast<uint64_t>(s_row) * D);
++  uint4* dp = reinterpret_cast<uint4*>(dst + static_cast<uint64_t>(r) * D);
++  for (uint32_t i = threadIdx.x; i < D8; i += 256u) dp[i] = sp[i];
++}
+diff --git a/zig/src/families/nemochonk/cuda/backend.zig b/zig/src/families/nemochonk/cuda/backend.zig
+index ec3a29a6..5c56a77d 100644
+--- a/zig/src/families/nemochonk/cuda/backend.zig
++++ b/zig/src/families/nemochonk/cuda/backend.zig
+@@ -449,13 +449,12 @@ pub const CudaBackend = struct {
+         const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
+         const gpu_sample = !is_greedy and canGpuSample(s.sampling.?);
+         try m.scratch.load(&m.state, &.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token}, m.stream);
+-        try m.graphs.runTargetDecode1(m.model, m.k, &m.state, &m.scratch, m.stream, is_greedy, gpu_sample, m.tapCtx());
+         if (gpu_sample) {
+             const sr = m.scratch.h_sample_rows.slice(kernels.SampleRow)[0..1];
+             sr[0] = makeSampleRow(s, pos);
+             try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.sample_rows.ptr, sr.ptr, @sizeOf(kernels.SampleRow), m.stream.handle), "cuMemcpyHtoDAsync");
+-            try m.k.sampleGumbelF32(m.stream, m.scratch.ref("logits"), m.scratch.ref("sample_rows"), m.scratch.ref("argmax_part"), m.scratch.ref("tokens"), 1, m.model.c.vocab);
+         }
++        try m.graphs.runTargetDecode1(m.model, m.k, &m.state, &m.scratch, m.stream, is_greedy, gpu_sample, m.tapCtx());
+         const toks = try m.syncTokens(1);
+         if (m.taps) |*ts| try ts.recordOne(m.stream, slot, m.state.streams[slot].pos);
+         m.slots[slot].last_argmax = toks[0];
+@@ -522,7 +521,6 @@ pub const CudaBackend = struct {
+         } else {
+             try m.scratch.load(&m.state, segments[0..windows.len], ids[0..total], m.stream);
+         }
+-        try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, use_gpu_sample, m.tapCtx());
+         if (use_gpu_sample) {
+             const sr = m.scratch.h_sample_rows.slice(kernels.SampleRow)[0..total];
+             for (windows, segments[0..windows.len]) |w, segment| {
+@@ -532,8 +530,8 @@ pub const CudaBackend = struct {
+                 }
+             }
+             try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.sample_rows.ptr, sr.ptr, total * @sizeOf(kernels.SampleRow), m.stream.handle), "cuMemcpyHtoDAsync");
+-            try m.k.sampleGumbelF32(m.stream, m.scratch.ref("logits"), m.scratch.ref("sample_rows"), m.scratch.ref("argmax_part"), m.scratch.ref("tokens"), @intCast(total), vocab);
+         }
++        try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, use_gpu_sample, m.tapCtx());
+ 
+         // Keep verify h_final rows ON DEVICE (zero H2D/D2H roundtrip!) for MTP sync in `draft()`!
+         const H: usize = m.model.c.hidden;
+@@ -683,44 +681,22 @@ pub const CudaBackend = struct {
+                         off += rows.len;
+                     }
+                 }
+-                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_sync_ids.ptr, h_sync_ids.ptr, total_sync * 4, m.stream.handle), "cuMemcpyHtoDAsync");
+-                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_mrows.ptr, h_mrows.ptr, total_sync * @sizeOf(kernels.DsaRow), m.stream.handle), "cuMemcpyHtoDAsync");
+-                try forward.encodeMtpEx(m.model, m.k, &m.state, &m.scratch, m.stream, m.scratch.ref("mtp_sync_ids"), m.scratch.ref("h_final"), m.scratch.ref("mtp_mrows"), m.scratch.ref("mtp_h_out"), null, total_sync, max_pos0);
+-
+-                // Gather each stream's last MTP hidden row into contiguous `mtp_h_in[0..N]` and run 1 shortlist LM-head!
+-                for (0..N) |ri| {
+-                    try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(
+-                        m.scratch.mtp_h_in.ptr + ri * H * 2,
+-                        m.scratch.mtp_h_out.ptr + @as(usize, last_idx[ri]) * H * 2,
+-                        H * 2,
+-                        m.stream.handle,
+-                    ), "cuMemcpyDtoDAsync");
+-                }
+-                const dh_full = m.model.head.draft_lm_head.?;
+-                const dv: u32 = if (m.scratch.draft_vocab > 0 and m.scratch.draft_vocab <= dh_full.rows()) m.scratch.draft_vocab else dh_full.rows();
+-                const dh = dh_full.sliceRows(0, dv);
+-                const da_head = kernels.DenseArgs{ .K = @intCast(H), .N = dv, .rows = @intCast(N), .x_stride = @intCast(H), .y_stride = dv };
+-                _ = try m.k.lmheadArgmaxMr(m.stream, m.scratch.ref("mtp_h_in"), dh, null, m.model.head.draft_lut, m.scratch.ref("argmax_part"), m.scratch.ref("tokens"), da_head);
+-
+-                var cur_h = m.scratch.ref("mtp_h_in");
+-                var ping = true;
++                for (0..N) |ri| h_sync_ids[16 + ri] = last_idx[ri];
++                var max_pos_all: u32 = max_pos0;
+                 var step_i: u32 = 1;
+                 while (step_i < max_depth) : (step_i += 1) {
+-                    const out_h = if (ping) m.scratch.ref("mtp_h_pool") else m.scratch.ref("mtp_h_in");
+-                    ping = !ping;
+-                    const mr_base = @as(usize, step_i) * 16;
+-                    var step_max_p: u32 = 0;
++                    const mr_base = 16 + @as(usize, step_i - 1) * 8;
+                     for (0..N) |ri| {
+                         const p = @min(mtp_starts[ri] + sync_lens[ri] + (step_i - 1), m.state.limits.max_ctx - 1);
+                         h_mrows[mr_base + ri] = .{ .slot = slots_arr[ri], .pos = p };
+-                        if (p > step_max_p) step_max_p = p;
++                        if (p > max_pos_all) max_pos_all = p;
+                     }
+-                    try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_mrows.ptr, &h_mrows[mr_base], N * @sizeOf(kernels.DsaRow), m.stream.handle), "cuMemcpyHtoDAsync");
+-                    const prev_toks = m.scratch.ref("tokens").at(@as(usize, step_i - 1) * N * 4);
+-                    try forward.encodeMtpEx(m.model, m.k, &m.state, &m.scratch, m.stream, prev_toks, cur_h, m.scratch.ref("mtp_mrows"), out_h, null, @intCast(N), step_max_p);
+-                    _ = try m.k.lmheadArgmaxMr(m.stream, out_h, dh, null, m.model.head.draft_lut, m.scratch.ref("argmax_part"), m.scratch.ref("tokens").at(@as(usize, step_i) * N * 4), da_head);
+-                    cur_h = out_h;
+                 }
++                const sync_upload_len: usize = 16 + N;
++                const mrows_upload_len: usize = if (max_depth > 1) (16 + @as(usize, max_depth - 1) * 8) else total_sync;
++                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_sync_ids.ptr, h_sync_ids.ptr, sync_upload_len * 4, m.stream.handle), "cuMemcpyHtoDAsync");
++                try m.d.check(m.d.api.cuMemcpyHtoDAsync_v2(m.scratch.mtp_mrows.ptr, h_mrows.ptr, mrows_upload_len * @sizeOf(kernels.DsaRow), m.stream.handle), "cuMemcpyHtoDAsync");
++                try m.graphs.runDraftBatch(m.model, m.k, &m.state, &m.scratch, m.stream, total_sync, @intCast(N), max_depth, max_pos_all);
+ 
+                 const total_toks = @as(usize, max_depth) * N;
+                 const h_toks = try m.syncTokens(total_toks);
+@@ -764,7 +740,8 @@ pub const CudaBackend = struct {
+             }
+ 
+             const lone = requests.len == 1 and helpers.activeSlots(m.slots) <= 1;
+-            try tree_draft.runDraftSlot(m.model, m.k, &m.state, &m.scratch, m.stream, slot, rec, sync_ids_buf[0..sync_rows], mtp_start, depth, m.use_tree and lone, &m.graphs);
++            const is_greedy = (r.stream.sampling == null or r.stream.sampling.?.temperature <= 0);
++            try tree_draft.runDraftSlot(m.model, m.k, &m.state, &m.scratch, m.stream, slot, rec, sync_ids_buf[0..sync_rows], mtp_start, depth, m.use_tree and is_greedy and lone, &m.graphs);
+         }
+     }
+ 
+diff --git a/zig/src/families/nemochonk/cuda/forward.zig b/zig/src/families/nemochonk/cuda/forward.zig
+index 81630382..afa8dd00 100644
+--- a/zig/src/families/nemochonk/cuda/forward.zig
++++ b/zig/src/families/nemochonk/cuda/forward.zig
+@@ -18,6 +18,7 @@ pub const ForwardOpts = struct {
+     stop_after_block: ?u32 = null,
+     argmax_only: bool = false,
+     skip_argmax: bool = false,
++    gpu_sample: bool = false,
+     taps: ?taps_mod.TapCtx = null,
+     vis: vision_mod.ScatterOpts = .{},
+ };
+@@ -167,7 +168,9 @@ pub fn encodeTarget(
+             const da_hi = kernels.DenseArgs{ .K = H, .N = m.head.lm_head_hi.rows(), .rows = lr, .x_stride = H, .y_stride = c.vocab };
+             try k.dense(s, h_ref, m.head.lm_head_lo, sc.ref("logits"), true, da_lo);
+             try k.dense(s, h_ref, m.head.lm_head_hi, sc.ref("logits").at(@as(usize, m.head.lm_head_lo.rows()) * 4), true, da_hi);
+-            if (!opts.skip_argmax) {
++            if (opts.gpu_sample) {
++                try k.sampleGumbelF32(s, sc.ref("logits"), sc.ref("sample_rows"), sc.ref("argmax_part"), sc.ref("tokens"), lr, c.vocab);
++            } else if (!opts.skip_argmax) {
+                 try k.argmaxF32(s, sc.ref("logits"), sc.ref("argmax_part"), sc.ref("tokens"), lr, c.vocab);
+             }
+         }
+@@ -350,6 +353,57 @@ pub fn encodeMtpTop4(
+     try k.draftTop4Softmax(s, sc.ref("logits"), m.head.draft_lut, sc.ref("draft_top4"), score_rows, dv, dv);
+ }
+ 
++/// Graph-friendly batched multi-stream MTP drafting: expects `mtp_sync_ids[0..total_sync]`,
++/// `mtp_sync_ids[16..16+n_streams]` = `last_idx`, `mtp_mrows[0..total_sync]` = step-0 rows,
++/// and `mtp_mrows[16 + (step_i-1)*8 ..][0..n_streams]` = step `step_i` rows.
++pub fn encodeDraftBatch(
++    m: *const weights.Model,
++    k: *const kernels.Kernels,
++    st: *const State,
++    sc: *const Scratch,
++    s: Stream,
++    total_sync: u32,
++    n_streams: u32,
++    max_depth: u32,
++    max_pos_all: u32,
++) !void {
++    const H: u32 = m.c.hidden;
++    const row_sz = @sizeOf(kernels.DsaRow);
++    try encodeMtpEx(
++        m,
++        k,
++        st,
++        sc,
++        s,
++        sc.ref("mtp_sync_ids"),
++        sc.ref("h_final"),
++        sc.ref("mtp_mrows"),
++        sc.ref("mtp_h_out"),
++        null,
++        total_sync,
++        max_pos_all,
++    );
++    try k.gatherBf16Rows(s, sc.ref("mtp_h_out"), sc.ref("mtp_sync_ids").at(16 * 4), sc.ref("mtp_h_in"), n_streams, H);
++    const dh_full = m.head.draft_lm_head.?;
++    const dv: u32 = if (sc.draft_vocab > 0 and sc.draft_vocab <= dh_full.rows()) sc.draft_vocab else dh_full.rows();
++    const dh = dh_full.sliceRows(0, dv);
++    const da_head = kernels.DenseArgs{ .K = H, .N = dv, .rows = n_streams, .x_stride = H, .y_stride = dv };
++    _ = try k.lmheadArgmaxMr(s, sc.ref("mtp_h_in"), dh, null, m.head.draft_lut, sc.ref("argmax_part"), sc.ref("tokens"), da_head);
++
++    var cur_h = sc.ref("mtp_h_in");
++    var ping = true;
++    var step_i: u32 = 1;
++    while (step_i < max_depth) : (step_i += 1) {
++        const out_h = if (ping) sc.ref("mtp_h_pool") else sc.ref("mtp_h_in");
++        ping = !ping;
++        const mrows_step = sc.ref("mtp_mrows").at((16 + @as(usize, step_i - 1) * 8) * row_sz);
++        const prev_toks = sc.ref("tokens").at(@as(usize, step_i - 1) * n_streams * 4);
++        try encodeMtpEx(m, k, st, sc, s, prev_toks, cur_h, mrows_step, out_h, null, n_streams, max_pos_all);
++        _ = try k.lmheadArgmaxMr(s, out_h, dh, null, m.head.draft_lut, sc.ref("argmax_part"), sc.ref("tokens").at(@as(usize, step_i) * n_streams * 4), da_head);
++        cur_h = out_h;
++    }
++}
++
+ // CUDA Graph replay cache for zero-overhead decode, verify, draft, tree top-4, and fused MTP+verify.
+ const forward_graphs = @import("forward_graphs.zig");
+ pub const GraphKey = forward_graphs.GraphKey;
+diff --git a/zig/src/families/nemochonk/cuda/forward_graphs.zig b/zig/src/families/nemochonk/cuda/forward_graphs.zig
+index b3343303..6cc43ed9 100644
+--- a/zig/src/families/nemochonk/cuda/forward_graphs.zig
++++ b/zig/src/families/nemochonk/cuda/forward_graphs.zig
+@@ -14,9 +14,10 @@ const encodeTarget = fwd.encodeTarget;
+ const encodeMtpEx = fwd.encodeMtpEx;
+ const encodeFusedMtpVerifyEx = fwd.encodeFusedMtpVerifyEx;
+ const encodeMtpTop4 = fwd.encodeMtpTop4;
++const encodeDraftBatch = fwd.encodeDraftBatch;
+ 
+ pub const GraphKey = struct {
+-    kind: enum(u8) { decode_r1, verify_single, draft_chain, fused_mtp, mtp_top4 },
++    kind: enum(u8) { decode_r1, verify_single, draft_chain, fused_mtp, mtp_top4, draft_batch },
+     p1: u8 = 0,
+     p2: u8 = 0,
+     nseg: u8 = 1,
+@@ -94,15 +95,15 @@ pub const GraphCache = struct {
+         sc: *Scratch,
+         s: Stream,
+         argmax_only: bool,
+-        skip_argmax: bool,
++        gpu_sample: bool,
+         taps: ?taps_mod.TapCtx,
+     ) !void {
+         if (!gc.enabled or sc.nseg != 1 or sc.rows != 1 or !sc.gdp_commit_nokept) {
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = gpu_sample, .gpu_sample = gpu_sample, .taps = taps });
+             return;
+         }
+         const sb = sparseBucket(sc.max_pos, m.c.dsa_topk, st.limits.max_ctx);
+-        const p2: u8 = @intCast(@as(u32, @intFromBool(argmax_only)) | (@as(u32, @intFromBool(taps != null)) << 1) | (@as(u32, @intFromBool(skip_argmax)) << 2));
++        const p2: u8 = @intCast(@as(u32, @intFromBool(argmax_only)) | (@as(u32, @intFromBool(taps != null)) << 1) | (@as(u32, @intFromBool(gpu_sample)) << 2));
+         const key = GraphKey{ .kind = .decode_r1, .p1 = 1, .p2 = p2, .nseg = 1, .sparse_bkt = sb.bkt };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+@@ -117,7 +118,7 @@ pub const GraphCache = struct {
+             sc.graph_sparse_len = prev_sl;
+         }
+         try cuda.graph.beginCapture(s, .thread_local);
+-        encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps }) catch |err| {
++        encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = gpu_sample, .gpu_sample = gpu_sample, .taps = taps }) catch |err| {
+             var g = cuda.graph.endCapture(s) catch null;
+             if (g) |*gr| gr.deinit();
+             return err;
+@@ -125,7 +126,7 @@ pub const GraphCache = struct {
+         if (!try gc.finishCapture(s, key)) {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = 1, .argmax_only = argmax_only, .skip_argmax = gpu_sample, .gpu_sample = gpu_sample, .taps = taps });
+         }
+     }
+ 
+@@ -138,15 +139,15 @@ pub const GraphCache = struct {
+         s: Stream,
+         logits_rows: u32,
+         argmax_only: bool,
+-        skip_argmax: bool,
++        gpu_sample: bool,
+         taps: ?taps_mod.TapCtx,
+     ) !void {
+         if (!gc.enabled or sc.nseg == 0 or sc.nseg > 8 or sc.rows == 0 or sc.rows > 16 or sc.gdp_commit_nokept) {
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = gpu_sample, .gpu_sample = gpu_sample, .taps = taps });
+             return;
+         }
+         const sb = sparseBucket(sc.max_pos, m.c.dsa_topk, st.limits.max_ctx);
+-        const p2: u8 = @intCast((logits_rows & 0x1F) | (@as(u32, @intFromBool(argmax_only)) << 5) | (@as(u32, @intFromBool(taps != null)) << 6) | (@as(u32, @intFromBool(skip_argmax)) << 7));
++        const p2: u8 = @intCast((logits_rows & 0x1F) | (@as(u32, @intFromBool(argmax_only)) << 5) | (@as(u32, @intFromBool(taps != null)) << 6) | (@as(u32, @intFromBool(gpu_sample)) << 7));
+         const key = GraphKey{ .kind = .verify_single, .p1 = @intCast(sc.rows), .p2 = p2, .nseg = @intCast(sc.nseg), .sparse_bkt = sb.bkt };
+         if (gc.find(key)) |exec| {
+             try exec.launchOn(s);
+@@ -161,7 +162,7 @@ pub const GraphCache = struct {
+             sc.graph_sparse_len = prev_sl;
+         }
+         try cuda.graph.beginCapture(s, .thread_local);
+-        encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps }) catch |err| {
++        encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = gpu_sample, .gpu_sample = gpu_sample, .taps = taps }) catch |err| {
+             var g = cuda.graph.endCapture(s) catch null;
+             if (g) |*gr| gr.deinit();
+             return err;
+@@ -169,7 +170,7 @@ pub const GraphCache = struct {
+         if (!try gc.finishCapture(s, key)) {
+             sc.graph_mode = prev_gm;
+             sc.graph_sparse_len = prev_sl;
+-            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = skip_argmax, .taps = taps });
++            try encodeTarget(m, k, st, sc, s, .{ .logits_rows = logits_rows, .argmax_only = argmax_only, .skip_argmax = gpu_sample, .gpu_sample = gpu_sample, .taps = taps });
+         }
+     }
+ 
+@@ -354,4 +355,53 @@ pub const GraphCache = struct {
+             try encodeMtpTop4(m, k, st, sc, s, rows, max_pos, absorb_h_final);
+         }
+     }
++
++    pub fn runDraftBatch(
++        gc: *GraphCache,
++        m: *const weights.Model,
++        k: *const kernels.Kernels,
++        st: *const State,
++        sc: *Scratch,
++        s: Stream,
++        total_sync: u32,
++        n_streams: u32,
++        max_depth: u32,
++        max_pos_all: u32,
++    ) !void {
++        if (!gc.enabled or total_sync == 0 or total_sync > 16 or n_streams == 0 or n_streams > 8 or max_depth == 0 or max_depth > 8 or sc.rows_max < 64 or m.head.draft_lm_head == null) {
++            try encodeDraftBatch(m, k, st, sc, s, total_sync, n_streams, max_depth, max_pos_all);
++            return;
++        }
++        const sb = sparseBucket(max_pos_all, m.c.dsa_topk, st.limits.max_ctx);
++        const key = GraphKey{
++            .kind = .draft_batch,
++            .p1 = @intCast(total_sync),
++            .p2 = @intCast((n_streams << 4) | max_depth),
++            .nseg = 1,
++            .sparse_bkt = sb.bkt,
++        };
++        if (gc.find(key)) |exec| {
++            try exec.launchOn(s);
++            return;
++        }
++        const prev_gm = sc.graph_mode;
++        const prev_sl = sc.graph_sparse_len;
++        sc.graph_mode = true;
++        sc.graph_sparse_len = sb.len;
++        defer {
++            sc.graph_mode = prev_gm;
++            sc.graph_sparse_len = prev_sl;
++        }
++        try cuda.graph.beginCapture(s, .thread_local);
++        encodeDraftBatch(m, k, st, sc, s, total_sync, n_streams, max_depth, max_pos_all) catch |err| {
++            var g = cuda.graph.endCapture(s) catch null;
++            if (g) |*gr| gr.deinit();
++            return err;
++        };
++        if (!try gc.finishCapture(s, key)) {
++            sc.graph_mode = prev_gm;
++            sc.graph_sparse_len = prev_sl;
++            try encodeDraftBatch(m, k, st, sc, s, total_sync, n_streams, max_depth, max_pos_all);
++        }
++    }
+ };
+diff --git a/zig/src/families/nemochonk/cuda/kernel_types.zig b/zig/src/families/nemochonk/cuda/kernel_types.zig
+index df99d583..5431253d 100644
+--- a/zig/src/families/nemochonk/cuda/kernel_types.zig
++++ b/zig/src/families/nemochonk/cuda/kernel_types.zig
+@@ -13,18 +13,18 @@ pub const GemvSet = struct {
+ };
+ 
+ pub const Lbf11GemvSet = struct {
+-    bf16: [7]cuda.Function,
+-    f32: [7]cuda.Function,
++    bf16: [8]cuda.Function,
++    f32: [8]cuda.Function,
+     bf16_1rw: [5]cuda.Function,
+     f32_1rw: [5]cuda.Function,
+-    sk2: [7]cuda.Function,
+-    sk3: [7]cuda.Function,
+-    sk4: [7]cuda.Function,
+-    sk4_gd: [7]cuda.Function,
++    sk2: [8]cuda.Function,
++    sk3: [8]cuda.Function,
++    sk4: [8]cuda.Function,
++    sk4_gd: [8]cuda.Function,
+     mma_bf16: cuda.Function,
+     mma_f32: cuda.Function,
+     mma_gd: cuda.Function,
+-    lmh_reg: [6]cuda.Function, // r2, r3, r4, r5, r8, r16
++    lmh_reg: [7]cuda.Function, // r2, r3, r4, r5, r8, r12, r16
+     lmh_mma: cuda.Function,
+     lmh_join_mr: cuda.Function,
+ };
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index a542acee..5872de2e 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -80,6 +80,7 @@ pub const Kernels = struct {
+     sample_gumbel_part: Function,
+     sample_gumbel_join: Function,
+     dsa_compact_path: Function,
++    gather_bf16_rows: Function,
+ 
+     bf16: GemvSet,
+     bf16_gate_down: [6]Function,
+@@ -92,7 +93,7 @@ pub const Kernels = struct {
+     lbf11_unpack_bf16: Function,
+     lbf11_gather_lut_bf16: Function,
+     lbf11: Lbf11GemvSet,
+-    lbf11_gate_down: [7]Function,
++    lbf11_gate_down: [8]Function,
+     lbf11_lmhead_argmax_r1: Function,
+     lbf11_lmhead_argmax_join: Function,
+     draft_top4_softmax: Function,
+@@ -223,6 +224,7 @@ pub const Kernels = struct {
+             .sample_gumbel_part = try m_route.function("nc_sample_gumbel_part"),
+             .sample_gumbel_join = try m_route.function("nc_sample_gumbel_join"),
+             .dsa_compact_path = try m_route.function("nc_dsa_compact_path"),
++            .gather_bf16_rows = try m_route.function("nc_gather_bf16_rows"),
+             .bf16 = .{
+                 .bf16 = .{
+                     try m_bf16.function("nc_bf16_gemv_bf16_r1"), try m_bf16.function("nc_bf16_gemv_bf16_r2"),
+@@ -257,13 +259,13 @@ pub const Kernels = struct {
+                     try m_lg.function("nc_lbf11_gemv_bf16_r1"), try m_lg.function("nc_lbf11_gemv_bf16_r2"),
+                     try m_lg.function("nc_lbf11_gemv_bf16_r3"), try m_lg.function("nc_lbf11_gemv_bf16_r4"),
+                     try m_lg.function("nc_lbf11_gemv_bf16_r5"), try m_lg.function("nc_lbf11_gemv_bf16_r8"),
+-                    try m_lg.function("nc_lbf11_gemv_bf16_r16"),
++                    try m_lg.function("nc_lbf11_gemv_bf16_r12"), try m_lg.function("nc_lbf11_gemv_bf16_r16"),
+                 },
+                 .f32 = .{
+                     try m_lg.function("nc_lbf11_gemv_f32_r1"), try m_lg.function("nc_lbf11_gemv_f32_r2"),
+                     try m_lg.function("nc_lbf11_gemv_f32_r3"), try m_lg.function("nc_lbf11_gemv_f32_r4"),
+                     try m_lg.function("nc_lbf11_gemv_f32_r5"), try m_lg.function("nc_lbf11_gemv_f32_r8"),
+-                    try m_lg.function("nc_lbf11_gemv_f32_r16"),
++                    try m_lg.function("nc_lbf11_gemv_f32_r12"), try m_lg.function("nc_lbf11_gemv_f32_r16"),
+                 },
+                 .bf16_1rw = .{
+                     try m_lg.function("nc_lbf11_gemv1_bf16_r1"), try m_lg.function("nc_lbf11_gemv1_bf16_r2"),
+@@ -279,25 +281,25 @@ pub const Kernels = struct {
+                     try m_sk.function("nc_lbf11_sk2_bf16_r1"), try m_sk.function("nc_lbf11_sk2_bf16_r2"),
+                     try m_sk.function("nc_lbf11_sk2_bf16_r3"), try m_sk.function("nc_lbf11_sk2_bf16_r4"),
+                     try m_sk.function("nc_lbf11_sk2_bf16_r5"), try m_sk.function("nc_lbf11_sk2_bf16_r8"),
+-                    try m_sk.function("nc_lbf11_sk2_bf16_r16"),
++                    try m_sk.function("nc_lbf11_sk2_bf16_r12"), try m_sk.function("nc_lbf11_sk2_bf16_r16"),
+                 },
+                 .sk3 = .{
+                     try m_sk.function("nc_lbf11_sk3_bf16_r1"), try m_sk.function("nc_lbf11_sk3_bf16_r2"),
+                     try m_sk.function("nc_lbf11_sk3_bf16_r3"), try m_sk.function("nc_lbf11_sk3_bf16_r4"),
+                     try m_sk.function("nc_lbf11_sk3_bf16_r5"), try m_sk.function("nc_lbf11_sk3_bf16_r8"),
+-                    try m_sk.function("nc_lbf11_sk3_bf16_r16"),
++                    try m_sk.function("nc_lbf11_sk3_bf16_r12"), try m_sk.function("nc_lbf11_sk3_bf16_r16"),
+                 },
+                 .sk4 = .{
+                     try m_sk.function("nc_lbf11_sk4_bf16_r1"), try m_sk.function("nc_lbf11_sk4_bf16_r2"),
+                     try m_sk.function("nc_lbf11_sk4_bf16_r3"), try m_sk.function("nc_lbf11_sk4_bf16_r4"),
+                     try m_sk.function("nc_lbf11_sk4_bf16_r5"), try m_sk.function("nc_lbf11_sk4_bf16_r8"),
+-                    try m_sk.function("nc_lbf11_sk4_bf16_r16"),
++                    try m_sk.function("nc_lbf11_sk4_bf16_r12"), try m_sk.function("nc_lbf11_sk4_bf16_r16"),
+                 },
+                 .sk4_gd = .{
+                     try m_sk.function("nc_lbf11_sk4_gd_r1"), try m_sk.function("nc_lbf11_sk4_gd_r2"),
+                     try m_sk.function("nc_lbf11_sk4_gd_r3"), try m_sk.function("nc_lbf11_sk4_gd_r4"),
+                     try m_sk.function("nc_lbf11_sk4_gd_r5"), try m_sk.function("nc_lbf11_sk4_gd_r8"),
+-                    try m_sk.function("nc_lbf11_sk4_gd_r16"),
++                    try m_sk.function("nc_lbf11_sk4_gd_r12"), try m_sk.function("nc_lbf11_sk4_gd_r16"),
+                 },
+                 .mma_bf16 = try m_sk.function("nc_lbf11_mma_bf16"),
+                 .mma_f32 = try m_sk.function("nc_lbf11_mma_f32"),
+@@ -305,7 +307,8 @@ pub const Kernels = struct {
+                 .lmh_reg = .{
+                     try m_sk.function("nc_lbf11_lmhead_reg_r2"), try m_sk.function("nc_lbf11_lmhead_reg_r3"),
+                     try m_sk.function("nc_lbf11_lmhead_reg_r4"), try m_sk.function("nc_lbf11_lmhead_reg_r5"),
+-                    try m_sk.function("nc_lbf11_lmhead_reg_r8"), try m_sk.function("nc_lbf11_lmhead_reg_r16"),
++                    try m_sk.function("nc_lbf11_lmhead_reg_r8"), try m_sk.function("nc_lbf11_lmhead_reg_r12"),
++                    try m_sk.function("nc_lbf11_lmhead_reg_r16"),
+                 },
+                 .lmh_mma = try m_sk.function("nc_lbf11_lmhead_mma_argmax"),
+                 .lmh_join_mr = try m_sk.function("nc_lbf11_lmhead_argmax_join_mr"),
+@@ -314,7 +317,7 @@ pub const Kernels = struct {
+                 try m_lg.function("nc_lbf11_gate_down_r1"), try m_lg.function("nc_lbf11_gate_down_r2"),
+                 try m_lg.function("nc_lbf11_gate_down_r3"), try m_lg.function("nc_lbf11_gate_down_r4"),
+                 try m_lg.function("nc_lbf11_gate_down_r5"), try m_lg.function("nc_lbf11_gate_down_r8"),
+-                try m_lg.function("nc_lbf11_gate_down_r16"),
++                try m_lg.function("nc_lbf11_gate_down_r12"), try m_lg.function("nc_lbf11_gate_down_r16"),
+             },
+             .lbf11_lmhead_argmax_r1 = try m_lg.function("nc_lbf11_lmhead_argmax_r1"),
+             .lbf11_lmhead_argmax_join = try m_lg.function("nc_lbf11_lmhead_argmax_join"),
+@@ -625,6 +628,17 @@ pub const Kernels = struct {
+         try launch(k.draft_top4_softmax, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
+     }
+ 
++    pub fn gatherBf16Rows(k: *const Kernels, s: Stream, src: Ref, row_idx: Ref, dst: Ref, n_rows: u32, D: u32) !void {
++        if (n_rows == 0) return;
++        var args = Args{};
++        args.add(src.ptr);
++        args.add(row_idx.ptr);
++        args.add(dst.ptr);
++        args.add(n_rows);
++        args.add(D);
++        try launch(k.gather_bf16_rows, .{ .grid = .{ .x = n_rows }, .block = .{ .x = 256 } }, s, &args);
++    }
++
+     pub fn dsaCompactPath(k: *const Kernels, s: Stream, kv_cache: Ref, ix_cache: Ref, slot: u32, slot_keys: u32, base_pos: u32, kept: u32, keep_path: u64, has_ix: bool) !void {
+         var args = Args{};
+         args.add(kv_cache.ptr);
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+index 393da9c9..b5d7e83b 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -19,7 +19,8 @@ fn rbBucket(rows: u32) usize {
+         4 => 3,
+         5 => 4,
+         6, 7, 8 => 5,
+-        else => 6,
++        9, 10, 11, 12 => 6,
++        else => 7,
+     };
+ }
+ 
+@@ -180,13 +181,13 @@ pub const Ops = struct {
+                 const bi = rbBucket(da.rows);
+                 const G = da.K >> 8;
+                 // Intra-block Split-K LBF11 GEMV for r=1..16 (bf16 outputs): 0-ULP invariant with r=1 across r=1..16!
+-                // Include gdp_qkvg (N=18528, G=12) on SK2 for r=1..5 (bi<=4: 56 regs vs 80-96 reg 2rw); keep 1rw for r>=6.
+-                if (!out_f32 and bi <= 6 and (da.N <= 16384 or (bi <= 4 and da.N <= 20480))) {
++                // Include gdp_qkvg (N=18528, G=12) on parallel SK2 across all r=1..16 (bi<=7).
++                if (!out_f32 and bi <= 7 and da.N <= 20480) {
+                     const sk: u32 = if (G == 3)
+                         3
+                     else if (G >= 16 and G % 4 == 0 and da.N <= 4096)
+                         4
+-                    else if (G >= 6 and G % 2 == 0 and (da.N <= 14336 or (bi <= 4 and da.N <= 20480)))
++                    else if (G >= 6 and G % 2 == 0 and da.N <= 20480)
+                         2
+                     else
+                         1;
+@@ -209,7 +210,7 @@ pub const Ops = struct {
+                         return;
+                     }
+                 }
+-                const use_1rw = (bi <= 4 and da.N <= 4096);
++                const use_1rw = (bi <= 4 and (da.N <= 4096 or out_f32));
+                 const f = if (use_1rw)
+                     (if (out_f32) k.lbf11.f32_1rw[bi] else k.lbf11.bf16_1rw[bi])
+                 else
+@@ -277,7 +278,7 @@ pub const Ops = struct {
+                     }
+                 }
+                 const bi = rbBucket(ga.rows);
+-                if (bi <= 6 and (ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
++                if (bi <= 7 and (ga.K >> 8) >= 4 and ((ga.K >> 8) % 4) == 0) {
+                     var args = Args{};
+                     args.add(x.ptr);
+                     args.add(p.sm.ptr);
+@@ -330,7 +331,8 @@ pub const Ops = struct {
+             4 => k.lbf11.lmh_reg[2],
+             5 => k.lbf11.lmh_reg[3],
+             6, 7, 8 => k.lbf11.lmh_reg[4],
+-            else => k.lbf11.lmh_reg[5],
++            9, 10, 11, 12 => k.lbf11.lmh_reg[5],
++            else => k.lbf11.lmh_reg[6],
+         };
+ 
+         var a0 = Args{};
+diff --git a/zig/src/families/nemochonk/cuda/kernels_seq.zig b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+index 8a74822a..b1413ab2 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_seq.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_seq.zig
+@@ -338,7 +338,7 @@ pub const Ops = struct {
+         args.add(xout.ptr);
+         args.add(xa);
+         const f = if (m4_only) k.xp_w2_rp4_m4 else k.xp_w2_rp4;
+-        try launch(f, .{ .grid = .{ .x = (xa.N + 31) / 32, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);
++        try launch(f, .{ .grid = .{ .x = (xa.N + 63) / 64, .y = max_slots }, .block = .{ .x = 128 } }, s, &args);
+     }
+ 
+     pub fn xpW1Rp8Gt4(k: anytype, s: Stream, x: Ref, table: Ref, slots: Ref, nslots: Ref, pairs: Ref, act: Ref, max_slots: u32, xa: XpArgs) !void {
+diff --git a/zig/src/families/nemochonk/cuda/layer.zig b/zig/src/families/nemochonk/cuda/layer.zig
+index b0a392f5..ebbf7e66 100644
+--- a/zig/src/families/nemochonk/cuda/layer.zig
++++ b/zig/src/families/nemochonk/cuda/layer.zig
+@@ -245,7 +245,10 @@ pub fn runMoeRouted(x: Ctx, s: Stream, m: *const weights.Moe, rows: u32) !void {
+                 try k.xpW2Rp4(s, sc.ref("xp_act"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_out"), max_slots, dn_args, true);
+             } else {
+                 try k.xpW1Rp4(s, sc.ref("lat_in"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_act"), max_slots, up_args, true);
+-                try k.xpW1Rp8Gt4(s, sc.ref("lat_in"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_act"), max_slots, up_args);
++                const max_gt4 = pairs / 5;
++                if (max_gt4 > 0) {
++                    try k.xpW1Rp8Gt4(s, sc.ref("lat_in"), tbl, sc.ref("slots").at(@as(usize, c.experts) * 3 * 4), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_act"), max_gt4, up_args);
++                }
+                 try k.xpW2Rp4(s, sc.ref("xp_act"), tbl, sc.ref("slots"), sc.ref("nslots"), sc.ref("pairs"), sc.ref("xp_out"), max_slots, dn_args, false);
+             }
+         } else {
+diff --git a/zig/src/families/nemochonk/cuda/round.zig b/zig/src/families/nemochonk/cuda/round.zig
+index ae86abc3..eb8033d8 100644
+--- a/zig/src/families/nemochonk/cuda/round.zig
++++ b/zig/src/families/nemochonk/cuda/round.zig
+@@ -228,7 +228,7 @@ pub const Scratch = struct {
+             .{ "rlogits", R * c.experts * 4 },
+             .{ "tids", P * 4 },
+             .{ "tw", P * 4 },
+-            .{ "slots", c.experts * 3 * 4 },
++            .{ "slots", (c.experts + c.experts / 2) * 3 * 4 },
+             .{ "nslots", 64 },
+             .{ "pairs", P * 4 },
+             .{ "where", P * 4 },
+diff --git a/zig/src/families/nemochonk/cuda/tree_draft.zig b/zig/src/families/nemochonk/cuda/tree_draft.zig
+index 9fb10f19..4ca3e0cc 100644
+--- a/zig/src/families/nemochonk/cuda/tree_draft.zig
++++ b/zig/src/families/nemochonk/cuda/tree_draft.zig
+@@ -12,8 +12,8 @@ const Ref = kernels.Ref;
+ 
+ // Measured GB10 target verify latency (ms) by rows = 1 + M_draft (bit-exact LBF11 + W2StripeK32 MXFP4 + CUDA Graphs).
+ pub const verify_ms = [17]f32{
+-    32.85, 32.85, 35.75, 38.05, 39.95, 43.35, 45.50, 47.60, 49.75,
+-    53.60, 57.50, 61.40, 65.30, 67.10, 68.85, 70.60, 72.40,
++    32.60, 32.60, 35.27, 37.48, 39.63, 41.83, 43.65, 45.45, 47.25,
++    49.92, 52.59, 55.26, 57.93, 60.95, 63.97, 66.99, 70.01,
+ };
+ 
+ pub const TreeConfig = struct {
+diff --git a/zig/tests/nemochonk/selftest_cuda.zig b/zig/tests/nemochonk/selftest_cuda.zig
+index cf861c9d..d04f3539 100644
+--- a/zig/tests/nemochonk/selftest_cuda.zig
++++ b/zig/tests/nemochonk/selftest_cuda.zig
+@@ -480,7 +480,7 @@ pub fn runKernelSelfTest(gpa: std.mem.Allocator, d: *const cuda.Driver, stream:
+ 
+         var d_tids = try cuda.DeviceBuffer.alloc(d, max_p * 4);
+         defer d_tids.free();
+-        var d_slots = try cuda.DeviceBuffer.alloc(d, E * 3 * 4);
++        var d_slots = try cuda.DeviceBuffer.alloc(d, (E + E / 2) * 3 * 4);
+         defer d_slots.free();
+         var d_nslots = try cuda.DeviceBuffer.alloc(d, 64);
+         defer d_nslots.free();

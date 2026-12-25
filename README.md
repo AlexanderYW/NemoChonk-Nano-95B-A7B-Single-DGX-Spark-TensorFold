@@ -61,17 +61,35 @@ prompt-cache parity).*
 | `q4`, `32768`, `gb10_costs=1` (v1) | 8.08 ms | 1.13 GiB | 34.0 / **88.9** | **36.4** / **70.8** | 32.2 / 91.4 | **45.8** / 80.1 | **8/8 PASS** |
 | `q4`, `32768`, `qhead` + `copy_first` + `plain_guard` + 0-spill `r8`/`gate_down` (v2, 3-run) | 7.67 ms | 1.13 GiB | 35.1 / 83.2 | 35.5 / 70.0 | 32.7 / **96.1** | 44.3 / 83.9 | **8/8 PASS** |
 | `q4`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs + 0-spill LBF11 (v3, 3-run) | **2.83 ms** | **1.13 GiB** | 37.1 / 85.2 | **37.9** / 78.2 | 35.8 / 81.4 | **48.3** / 87.6 | **8/8 PASS** |
-| **`q4`, `32768`, single-pass `r16`/`rp8_gt4` + batched multi-stream DFlash2 + multi-stream & >2K CUDA Graphs + GPU Gumbel sampler (default, 3-run)** | **2.84 ms** | 1.17 GiB | 37.3 / **92.8** | **37.9 / 80.3** | 35.1 / **106.3** | 46.0 / **93.6** | **8/8 PASS** |
+| `q4`, `32768`, single-pass `r16`/`rp8_gt4` + batched multi-stream DFlash2 + multi-stream & >2K CUDA Graphs + GPU Gumbel sampler (v4, 3-run) | **2.84 ms** | 1.17 GiB | 37.3 / 92.8 | 37.9 / 80.3 | 35.1 / **106.3** | 46.0 / 93.6 | **8/8 PASS** |
+| **`q4`, `32768`, + bit-exact `W2StripeK32` sparse W2 + `SK2`/`split2` `gdp_qkvg` + `lmhead_reg_r8` prefetch (default, `0003`, 3-run)** | **2.84 ms** | **1.17 GiB** | **37.6 / 97.1** | **40.1 / 85.4** | **40.3** / 92.9 | **46.7 / 103.2** | **8/8 PASS** |
 | `q4h8` (`q4` body + `q8` head), `32768`, `BN=32` MMA + CUDA Graphs | 3.07 ms | 1.13 GiB | **38.5** / 85.7 | 36.1 / 77.9 | 35.8 / 81.2 | 48.1 / 81.0 | 7/8 PASS\* |
 | `q8`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs | 4.47 ms | 1.63 GiB | 36.8 / 81.4 | 37.4 / 75.3 | **36.2** / 88.0 | 47.9 / 85.1 | **8/8 PASS** |
 | `q4`, `16384`, `gb10_costs=1` | 7.54 ms | 1.13 GiB | 32.4 / 81.4 | 33.4 / 74.1 | 31.0 / 97.5 | 42.0 / 85.0 | 7/8 PASS\* |
 
-**`DRAFTS=mtp` with the full patch (`r16`/`rp8_gt4` + batched multi-stream MTP + multi-stream & >2K CUDA Graphs + GPU Gumbel sampler, 3-run, `60.01 GiB` VRAM):**
-- `prose_greedy`: **37.9 tok/s** (1s) / **94.4 tok/s** (4s agg) *(was 40.7 / 85.2, **+10.8% 4s**)*
-- `prose_sampled`: **37.8 tok/s** (1s) / **91.1 tok/s** (4s agg) *(was 37.6 / 80.4, **+13.3% 4s**)*
-- `code_python`: **39.4 tok/s** (1s) / **117.4 tok/s** (4s agg) *(was 42.0 / 96.9, **+21.2% 4s**)*
-- `reasoning`: **49.3 tok/s** (1s) / **126.1 tok/s** (4s agg) *(was 47.9 / 107.0, **+17.9% 4s**)*
-- Cold prefill (9,019 tokens): **2,222 tok/s** (`4.06s`; `2,255 tok/s` / `4.00s` on `DFlash2`)
+**`DRAFTS=mtp` with the full patch stack (`0001`–`0004`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 3-run, `8/8 ALL PASSED` on `tools/check.py`):**
+- `prose_greedy`: **41.0 tok/s** (1s) / **93.1 tok/s** (4s agg) *(was 40.6 / 91.0 on `0003`)*
+- `prose_sampled`: **39.2 tok/s** (1s) / **99.6 tok/s** (4s agg) *(was 41.8 / 87.5 on `0003`, **+13.8% 4s**)*
+- `code_python`: **41.3 tok/s** (1s) / **104.4 tok/s** (4s agg) *(was 40.6 / 101.8 on `0003`, **+1.7% 1s / +2.6% 4s**)*
+- `reasoning`: **48.1 tok/s** (1s) / **131.7 tok/s** (4s agg) *(was 49.2 / 113.8 on `0003`, **+15.7% 4s**)*
+- Cold prefill (9,019 tokens): **2,353 tok/s** (`3.83s`; **2,403 tok/s** / `3.75s` on `DFlash2`)
+
+**`DRAFTS=dflash2` with the full patch stack (`0001`–`0004`, official rebuilt Docker image `nvcc 13.3`, `VISION=0`, 3-run, `7/8 PASS`\* on `tools/check.py`):**
+- `prose_greedy`: **39.1 tok/s** (1s) / **100.5 tok/s** (4s agg) *(was 39.5 / 94.0 on `0003`, **+6.9% 4s**)*
+- `prose_sampled`: **42.8 tok/s** (1s) / **90.4 tok/s** (4s agg) *(was 39.1 / 85.9 on `0003`, **+9.5% 1s / +5.2% 4s**)*
+- `code_python`: **39.3 tok/s** (1s) / **92.4 tok/s** (4s agg) *(was 38.8 / 108.3 on `0003`, **+1.3% 1s**)*
+- `reasoning`: **49.4 tok/s** (1s) / **97.9 tok/s** (4s agg) *(was 46.8 / 96.0 on `0003`, **+5.6% 1s / +2.0% 4s**)*
+
+**What [`patches/0004-gb10-zero-spill-and-batch-opt.patch`](patches/0004-gb10-zero-spill-and-batch-opt.patch) landed (0 B extra target VRAM, 100% lossless target verify):**
+- **Target `r12` row bucket, zero-spill LBF11 `SK2/3/4` + `SK4_GD` + `lmhead_reg`, and parallel `SK2` `gdp_qkvg` (`r=1..16`):** Fixed the +12.5 ms `r=8 -> r=12` latency cliff where every `r16` LBF11 kernel spilled (`REG:96 STACK:16`, `lmhead_reg_r16 REG:138`). Added dedicated `r12` (`rows = 9..12`) bucket, extended parallel `SK2` for `gdp_qkvg` (`N = 18528`) across all `rows = 1..16`, switched sampled FP32 `lm_head` (`r=1..5`) to 0-spill `1rw`, removed `xp[RB]` stack array in `2rw_impl`, and tuned `__launch_bounds__` (`STACK:0` on all `sk2/3/4`, `sk4_gd` except 8B on `r12`, `lmhead_reg_r2..r8`, and `lmhead_argmax_r1` with 1-block prefetch).
+- **MoE `xpW2Rp4` 2× grid fix, single-pass `RN=8` `W2`, compacted `gt4` slots, & 4-key vectorized `nc_dsa_mqa_attend` (`nc_experts_dec.cu`, `nc_dsa.cu`, `kernels_seq.zig`, `round.zig`, `layer.zig`):** Fixed `xpW2Rp4` launching `(N+31)/32` instead of `(N+63)/64` (50% dummy CTAs), added single-pass `nc_w2_kmaj_run8` for hot experts (`count = 5..8`), compacted `count > 4` slots into `slots + 3*experts` (`nslots[2]`), and tiled 4 keys per 2 `__syncthreads()` with `uint2` loads in `nc_dsa_mqa_attend`.
+- **Graphed GPU Gumbel sampling & 4-stream batched MTP CUDA Graph (`nc_route.cu`, `forward.zig`, `forward_graphs.zig`, `backend.zig`):** Moved `sample_rows` upload before graph replay so `sampleGumbelF32` runs inside target decode/verify CUDA Graphs, added `nc_gather_bf16_rows`, and captured multi-stream batched MTP drafting into `GraphCache.runDraftBatch` (single upfront H2D staging).
+- **Measured GB10 target verify sweep (`72L + LMHead`, CUDA Graphs, host `nvcc 13.0`):** `T=1: 32.60 ms` (was `32.95`), `T=2: 35.27` (was `36.20`), `T=3: 37.48` (was `38.41`), `T=4: 39.63` (was `39.94`), `T=5: 41.83` (was `43.63`), `T=8: 47.25` (was `50.30`, **−3.05 ms**), `T=12: 57.93` (was `68.28`, **−10.35 ms / −15.2%**), `T=16: 70.01` (was `76.46`, **−6.45 ms / −8.4%**).
+
+**What [`patches/0003-w2-zero-skip-and-gb10-target-opt.patch`](patches/0003-w2-zero-skip-and-gb10-target-opt.patch) landed (0 B extra VRAM, 0-ULP bit-exact target verify):**
+- **Bit-exact `W2StripeK32` activation zero-skipping (`nc_experts_dec.cu`, `nc_experts_mma.cu`, `weights.zig`, `layer.zig`):** Measured `clamped_relu2` routed MoE sparsity on real tokens is **85.8–88.6%** (`rows=1`), **83.0–84.9%** joint-zero (`rows=4`), and **81.4–82.7%** (`rows=8`). Repacks routed `W2` in-place on GPU at load into K-major `[G=128][N_TILES=12][j=0..31][m=0..31]` (`0 B` extra resident VRAM, `53.72 GiB == 53.72 GiB`) and skips exact-zero `xp_act` columns via `__ballot_sync` + `__ffs` (36–47 regs, 0 spills, 0-ULP identical). Cuts `xp_w2` **3.09×** at `rows=4` (`7.08 → 2.29 ms`) and **~2.0×** at `rows=8..16` (`12.22 → 6.24 ms`, `18.77 → 8.99 ms`), and updates `nc_experts_mma.cu` prefill MMA for K-major `W2` (+8.3% cold prefill `2,255 → 2,443 tok/s`).
+- **Bit-exact `SK2`/`split2` `gdp_qkvg` & `lmhead_reg_r8` prefetch (`nc_lbf11_sk.cu`, `nc_lbf11_gemv.cu`, `kernels_dense.zig`):** Enables `SK2` for `gdp_qkvg` (`N=18528`) at `rows=1..5` (cutting `gdp_qkvg` `12.40 → 11.48 ms` at `rows=4`, ~242 GB/s) and adds matching 2-half `split2` FP32 reduction in `nc_lbf11_gemv_1rw_impl` (`rows=6..16`, also dropping `r8` to 55 regs / 0 spills) for strict 0-ULP invariance across `rows=1..16`, plus 1-block prefetch in `lmhead_reg_r8` (`6.10 → 5.82 ms`).
+- **Measured GB10 target verify sweep (`72L + LMHead`, CUDA Graphs):** `T=1: 32.61 ms` (was `33.66`), `T=4: 39.68 ms` (was `43.71`, **−4.03 ms / +10.2%**), `T=8: 49.76 ms` (was `53.54`, **−3.78 ms / +7.6%**), `T=12: 65.60 ms` (was `71.07`), `T=16: 72.28 ms` (was `78.66`, **−6.38 ms / +8.8%**). Recalibrated GB10 verify cost curves in `dflash2.zig`, `backend_helpers.zig`, and `tree_draft.zig`.
 
 **What [`patches/0001-gb10-dflash2-perf.patch`](patches/0001-gb10-dflash2-perf.patch) landed (100% lossless target verify):**
 - **Target `nc_lbf11_*` spill fixes + single-pass `r16` LBF11 & `rp8_gt4` MXFP4 (`nc_lbf11_sk.cu`, `nc_lbf11_gemv.cu`, `nc_experts_dec.cu`, `layer.zig`):** Replaced `xp[RB]` pointer arrays with base pointer + stride (`0B` stack, `0B` spill), added single-pass `r16` LBF11 kernels (`rows = 9..16` read dense/head weights once instead of twice), and split routed MXFP4 into `rp4_m4` (`count <= 4`, 69/76 regs, 0 spill) + `rp8_gt4` (`count >= 5`, 8 tokens/weight pass, 0 spill).
@@ -83,6 +101,10 @@ prompt-cache parity).*
 - **GB10 cost curve, `.copy_first = true`, `.plain_guard = true`, `.limit_shared_drafts = true` (`dflash2.zig`):** Calibrates the planner for GB10's 273 GB/s unified memory with single-pass `r16` verify costs, checks context copies before neural drafting, and lets plain rounds compete with drafted rounds when concurrency makes drafting too costly.
 
 **What didn't help (tested and reverted):**
+- K-major LBF11 activation zero-skipping (`Lbf11Kmaj`) for `shared_w2` / `df.w2`: measured `shared_w2` joint activation sparsity was only `26–29%` at `rows=4` and `14–18%` at `rows=8` (far below routed `W2`'s `81–85%`), so skipped.
+- 1-stream `MTP_TREE=1` (`depth=7` with fused shortlist top-4) and linear `MTP_DEPTH=4` (`shared_mtp_cap=3`): `MTP_DEPTH=4` slightly regressed 1s (`41.2/39.7/41.3/47.5` vs `41.4/41.7/42.0/47.6` at `depth=3`), and `MTP_TREE=1` regressed 1s, failed `exact parity (reasoning)`, and threw `NemochonkWindow` on `code_python`.
+- DFlash2 4-stream readout pruning (gathering active `sum_i cap_i` rows before `draft_head` + `hproj` in `encodeBlockBatch`): regressed DFlash2 4s across all 4 workloads (`88.3 / 89.7 / 92.8 / 90.9` vs `94.3 / 90.4 / 94.4 / 101.4`) and dropped `check.py` from `8/8` to `7/8`.
+- Updating DFlash2's `gb10_verify_window_costs` table to lower `v2` latencies regressed 4s (`84.9–90.0` vs `88.3–92.8`).
 - Switching `nc_df2_q4_gemv` from coalesced 128B/warp `uint32_t` loads (`r0 += 8`) to strided `uint4` loads (`r0 += 16`) regressed `block_ms` to `9.47–11.55 ms`.
 - Shrinking DFlash2 Q4 MMA from `BN=32` (4 warps) to `BN=16` (2 warps, 94 regs) regressed `block_ms` (`5.17 → 5.20 ms`) and `reasoning` 4s (`93.0 → 84.5 tok/s`).
 - Raising `DRAFTS=mtp` verify/draft cost estimates in `backend_helpers.zig` / `tree_draft.zig` made the planner draft too shallowly (`code_python` 4s `96.9 → 88.8 tok/s`).
