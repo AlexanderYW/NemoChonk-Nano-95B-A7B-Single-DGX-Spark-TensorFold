@@ -67,18 +67,32 @@ prompt-cache parity).*
 | `q8`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs | 4.47 ms | 1.63 GiB | 36.8 / 81.4 | 37.4 / 75.3 | **36.2** / 88.0 | 47.9 / 85.1 | **8/8 PASS** |
 | `q4`, `16384`, `gb10_costs=1` | 7.54 ms | 1.13 GiB | 32.4 / 81.4 | 33.4 / 74.1 | 31.0 / 97.5 | 42.0 / 85.0 | 7/8 PASS\* |
 
-**`DRAFTS=mtp` with the full patch stack (`0001`–`0004`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 3-run, `8/8 ALL PASSED` on `tools/check.py`):**
-- `prose_greedy`: **41.0 tok/s** (1s) / **93.1 tok/s** (4s agg) *(was 40.6 / 91.0 on `0003`)*
-- `prose_sampled`: **39.2 tok/s** (1s) / **99.6 tok/s** (4s agg) *(was 41.8 / 87.5 on `0003`, **+13.8% 4s**)*
-- `code_python`: **41.3 tok/s** (1s) / **104.4 tok/s** (4s agg) *(was 40.6 / 101.8 on `0003`, **+1.7% 1s / +2.6% 4s**)*
-- `reasoning`: **48.1 tok/s** (1s) / **131.7 tok/s** (4s agg) *(was 49.2 / 113.8 on `0003`, **+15.7% 4s**)*
-- Cold prefill (9,019 tokens): **2,353 tok/s** (`3.83s`; **2,403 tok/s** / `3.75s` on `DFlash2`)
+**`DRAFTS=mtp` with the full patch stack (`0001`–`0005`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 3-run, `8/8 ALL PASSED` on `tools/check.py`\*):**
+- `prose_greedy`: **43.3 tok/s** (1s) / **117.3 tok/s** (4s agg) *(was 41.0 / 93.1 on `0004`, **+5.6% 1s / +26.0% 4s**)*
+- `prose_sampled`: **40.2 tok/s** (1s) / **114.1 tok/s** (4s agg) *(was 39.2 / 99.6 on `0004`, **+2.6% 1s / +14.6% 4s**)*
+- `code_python`: **42.9 tok/s** (1s) / **142.1 tok/s** (4s agg) *(was 41.3 / 104.4 on `0004`, **+3.9% 1s / +36.1% 4s**)*
+- `reasoning`: **49.9 tok/s** (1s) / **118.4 tok/s** (4s agg) *(was 48.1 / 131.7 on `0004`, **+3.7% 1s**)*
+- Cold prefill (9,019 tokens): **2,333 tok/s** (`3.87s`; **2,429 tok/s** / `3.71s` on `DFlash2`)
 
-**`DRAFTS=dflash2` with the full patch stack (`0001`–`0004`, official rebuilt Docker image `nvcc 13.3`, `VISION=0`, 3-run, `7/8 PASS`\* on `tools/check.py`):**
-- `prose_greedy`: **39.1 tok/s** (1s) / **100.5 tok/s** (4s agg) *(was 39.5 / 94.0 on `0003`, **+6.9% 4s**)*
-- `prose_sampled`: **42.8 tok/s** (1s) / **90.4 tok/s** (4s agg) *(was 39.1 / 85.9 on `0003`, **+9.5% 1s / +5.2% 4s**)*
-- `code_python`: **39.3 tok/s** (1s) / **92.4 tok/s** (4s agg) *(was 38.8 / 108.3 on `0003`, **+1.3% 1s**)*
-- `reasoning`: **49.4 tok/s** (1s) / **97.9 tok/s** (4s agg) *(was 46.8 / 96.0 on `0003`, **+5.6% 1s / +2.0% 4s**)*
+**`DRAFTS=dflash2` with the full patch stack (`0001`–`0005`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 3-run, `8/8 ALL PASSED` on `tools/check.py`):**
+- `prose_greedy`: **43.0 tok/s** (1s) / **100.7 tok/s** (4s agg) *(was 39.1 / 100.5 on `0004`, **+10.0% 1s**)*
+- `prose_sampled`: **41.9 tok/s** (1s) / **92.0 tok/s** (4s agg) *(was 42.8 / 90.4 on `0004`, **+1.8% 4s**)*
+- `code_python`: **37.3 tok/s** (1s) / **109.0 tok/s** (4s agg) *(was 39.3 / 92.4 on `0004`, **+18.0% 4s**)*
+- `reasoning`: **50.4 tok/s** (1s) / **99.0 tok/s** (4s agg) *(was 49.4 / 97.9 on `0004`, **+2.0% 1s / +1.1% 4s**)*
+
+**What [`patches/0005-lbf11-lane24-fused-sample-w2-sk16-df2-l2.patch`](patches/0005-lbf11-lane24-fused-sample-w2-sk16-df2-l2.patch) landed (0 B extra target VRAM, 100% lossless target verify):**
+- **`LBF11-Lane24` per-lane packed bit-exact LBF11 (`nc_dense_common.cuh`, `nc_lbf11_pack.cu`, `nc_lbf11_sk.cu`, `nc_lbf11_gemv.cu`):** Packs 4 lanes' 24-bit exponent codes into 3 `uint32_t` words (exact same 96 B/block footprint, 1 warp shuffle instead of 24) with warp-uniform `__any_sync` escape guard. Eliminates ALL register spills across `nc_lbf11_sk.cu` and `nc_lbf11_gemv.cu` (`lmhead_reg_r12`: 72B→0B, `lmhead_reg_r16`: 48B→0B, `sk4_gd_r12`: 8B→0B).
+- **Warp-parallel `lmhead_reg` + fused bit-exact `lmheadSampleMr` (`nc_lbf11_sk.cu`, `kernels_dense.zig`, `forward.zig`, `forward_graphs.zig`, `backend.zig`):** Assigns one lane per batch row in register `(bv, bi)` tracking and enables 1-block weight prefetch for `RB<=8` (`rows=16 head 7.49 → 7.06 ms`, `0B` spill). Adds fused bit-exact LBF11 LM-head + Gumbel-max sampling (`nc_lbf11_lmhead_sample_reg_r1..r16` + `nc_lbf11_lmhead_sample_join_mr`, `0B` spill, 100% exact match in selftest) whenever all batch rows satisfy `is_greedy != 0 || min_log <= -24.0f`, eliminating FP32 logits DRAM writes and 2 extra DRAM read passes.
+- **16-warp Split-K + 4-way `nz_mask` prefetch `W2StripeK32` (`nc_experts_dec.cu`, `kernels_seq.zig`):** Upgrades `nc_w2_kmaj_run` / `nc_w2_kmaj_run8` uniformly across `r=1..16` to 16 split-K warps (`512 threads`, `sm_red[16][64]`, `nc_xp_w2_r1` 39 regs / 0B spill / 100% occupancy) with 4-way `nz_mask` prefetch on `RN<=2` (exact 16-way balanced tree, 0-ULP consistent across `r=1..16`). Cuts `xp_w2` **−44.1%** at `rows=1` (`1.45 → 0.81 ms`), **−23.8%** at `rows=8` (`5.51 → 4.20 ms`), **−19.0%** at `rows=12` (`7.21 → 5.84 ms`), and **−21.5%** at `rows=16` (`8.42 → 6.61 ms`).
+- **4-stream DFlash2 `nc_df2_q4_mma` / `nc_df2_q8_mma` L2 tiling (`nc_dflash2.cu`, `dflash2_kernels.zig`):** Reuses dequantized `sm_w[32, 264]` across up to 4 row tiles (`64` rows/CTA, `acc[4][4]` unrolled with `0B` stack frame / `0B` spill), loading & dequantizing the 56.6 MB `draft_head_q` once instead of 4× on 4-stream DFlash2.
+- **Recalibrated GB10 cost curves & contiguous 4s MTP copy (`backend_helpers.zig`, `tree_draft.zig`, `dflash2.zig`, `backend.zig`):** Updated `mtp_window_costs` (extended through `width=16`), `verify_ms`, and `gb10_verify_window_costs` to measured post-`0005` `T=1..16` latencies, and added a contiguous `copyFrom` fast path in batched MTP `draft()`.
+- **Measured GB10 target verify sweep (`72L + LMHead`, CUDA Graphs, host `nvcc 13.0`):** `T=1: 31.94 ms` (was `32.69`), `T=2: 34.39` (was `35.29`), `T=3: 36.76` (was `37.41`), `T=4: 38.62` (was `39.42`), `T=5: 40.54` (was `41.80`), `T=8: 45.77` (was `47.38`, **−1.61 ms**), `T=12: 55.58` (was `58.38`, **−2.80 ms / −4.8%**), `T=16: 65.02` (was `70.44`, **−5.42 ms / −7.7%**).
+
+**`DRAFTS=mtp` with `0001`–`0004` (previous official image `nvcc 13.3`, `VISION=1`, 3-run, `8/8 ALL PASSED`):**
+- `prose_greedy`: 41.0 / 93.1 · `prose_sampled`: 39.2 / 99.6 · `code_python`: 41.3 / 104.4 · `reasoning`: 48.1 / 131.7
+
+**`DRAFTS=dflash2` with `0001`–`0004` (previous official image `nvcc 13.3`, `VISION=0`, 3-run, `7/8 PASS`\*):**
+- `prose_greedy`: 39.1 / 100.5 · `prose_sampled`: 42.8 / 90.4 · `code_python`: 39.3 / 92.4 · `reasoning`: 49.4 / 97.9
 
 **What [`patches/0004-gb10-zero-spill-and-batch-opt.patch`](patches/0004-gb10-zero-spill-and-batch-opt.patch) landed (0 B extra target VRAM, 100% lossless target verify):**
 - **Target `r12` row bucket, zero-spill LBF11 `SK2/3/4` + `SK4_GD` + `lmhead_reg`, and parallel `SK2` `gdp_qkvg` (`r=1..16`):** Fixed the +12.5 ms `r=8 -> r=12` latency cliff where every `r16` LBF11 kernel spilled (`REG:96 STACK:16`, `lmhead_reg_r16 REG:138`). Added dedicated `r12` (`rows = 9..12`) bucket, extended parallel `SK2` for `gdp_qkvg` (`N = 18528`) across all `rows = 1..16`, switched sampled FP32 `lm_head` (`r=1..5`) to 0-spill `1rw`, removed `xp[RB]` stack array in `2rw_impl`, and tuned `__launch_bounds__` (`STACK:0` on all `sk2/3/4`, `sk4_gd` except 8B on `r12`, `lmhead_reg_r2..r8`, and `lmhead_argmax_r1` with 1-block prefetch).
@@ -110,6 +124,10 @@ prompt-cache parity).*
 - Raising `DRAFTS=mtp` verify/draft cost estimates in `backend_helpers.zig` / `tree_draft.zig` made the planner draft too shallowly (`code_python` 4s `96.9 → 88.8 tok/s`).
 - Software-pipelined prefetching in target MXFP4 (`nc_experts_dec.cu`) and LBF11 (`nc_lbf11_gemv.cu`/`nc_lbf11_sk.cu`) raised `rp4` register pressure (80 regs) and regressed 3 of 4 workloads (`reasoning` `48.3 → 46.8 tok/s`).
 - `Q4` 32K shortlist head (`TF_NEMOCHONK_MTP_Q4_HEAD`) and deeper/wider `TreeConfig` (`max_depth=4, expand_max=3, stop_thresh=0.18`) for `DRAFTS=mtp` lifted `reasoning` 1s (`47.9 → 48.9 tok/s`) but slightly regressed `prose_sampled` (`37.6 → 35.7–36.6`) and `code_python` (`42.0 → 41.5–41.7`).
+- Concurrent `overlap_moe` on small decode/verify batches (`rows <= 16` in `forward.zig`): regressed every verify width `T=1..16` by `+0.04..+0.67 ms` and `MTP r=1` (`2.15 → 2.25 ms`) due to fork/join overhead and LPDDR5x/L2 contention.
+- Shared-`X` 4-row/CTA `SK2` (`nc_lbf11_sk2_smx_bf16_r8/r12/r16`, 62–64 regs, 0B spill): per-`g` `__syncthreads()` stalled DRAM-bound warps and dropped occupancy, regressing `T=8 (+0.95 ms)`, `T=12 (+1.44 ms)`, and `T=16 (+1.70 ms)`.
+- Hoisted FP4 nibble unpacking in `nc_xp_w1_rp8_gt4` (107 regs, 0B spill): halved occupancy and regressed `xp_w1` by `+0.16..+0.33 ms` at `rows=8, 12, 16`.
+- 96-block 48-SM split-DV verify GDP kernel (`nc_gdp_dec_verify`, 56 regs, 0B spill, bit-exact): redundant `conv_head`/`log_x`/`log_k`/`qkvg` reads plus `nc_gdp_onorm` launch regressed real verify `gdp_k` (`rows=4: 0.93 → 1.22 ms`, `rows=8: 1.46 → 1.71 ms`).
 
 ## What is pinned
 
