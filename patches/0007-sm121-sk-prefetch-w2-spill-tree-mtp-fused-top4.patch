@@ -1,0 +1,727 @@
+diff --git a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+index e6e105e8..94cab532 100644
+--- a/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
++++ b/zig/kernels/cuda/nemochonk/nc_experts_dec.cu
+@@ -317,10 +317,6 @@ __device__ __forceinline__ void nc_w2_kmaj_run8(
+     if (nz_mask == 0u) continue;
+ 
+     const uint64_t tile_idx = static_cast<uint64_t>(g) * n_tiles + nt;
+-    const uint16_t sc_pair = __ldg(reinterpret_cast<const uint16_t*>(w.w2s + tile_idx * 64u) + lane);
+-    const float sc0 = nc_e8m0_fp4(static_cast<uint8_t>(sc_pair & 0xFFu));
+-    const float sc1 = nc_e8m0_fp4(static_cast<uint8_t>(sc_pair >> 8));
+-
+     float g0[8], g1[8];
+ #pragma unroll
+     for (int r = 0; r < 8; ++r) { g0[r] = 0.0f; g1[r] = 0.0f; }
+@@ -337,6 +333,9 @@ __device__ __forceinline__ void nc_w2_kmaj_run8(
+         g0[r] = fmaf(x0, f0.x, g0[r]); g1[r] = fmaf(x0, f0.y, g1[r]);
+       }
+     }
++    const uint16_t sc_pair = __ldg(reinterpret_cast<const uint16_t*>(w.w2s + tile_idx * 64u) + lane);
++    const float sc0 = nc_e8m0_fp4(static_cast<uint8_t>(sc_pair & 0xFFu));
++    const float sc1 = nc_e8m0_fp4(static_cast<uint8_t>(sc_pair >> 8));
+ #pragma unroll
+     for (int r = 0; r < 8; ++r) {
+       acc0[r] = fmaf(g0[r], sc0, acc0[r]);
+diff --git a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+index 5a4917dc..ad2e2094 100644
+--- a/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
++++ b/zig/kernels/cuda/nemochonk/nc_lbf11_sk.cu
+@@ -79,17 +79,72 @@ __device__ __forceinline__ void nc_lbf11_sk_gemv_impl(
+ #pragma unroll
+     for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+ 
++    const uint32_t sub = lane & 3u;
++    const uint32_t bp_off = (lane >> 2) * 3u + sub;
++
+     if constexpr (RB == 2) {
+       const uint4* x0 = reinterpret_cast<const uint4*>(X + static_cast<uint64_t>(r0) * a.x_stride);
+       const uint32_t dx = (rn > 1u) ? (a.x_stride >> 3) : 0u;
+-      for (uint32_t g = g0; g < g1; ++g) {
+-        float w[8];
+-        nc_lbf11_sk_dec8_f(sm, bp, esc_off, esc, b_base + g, lane, lane_mask, e_base, w);
+-        const uint32_t koff = g * 32u + lane;
+-        const uint4 xv0 = __ldg(x0 + koff);
+-        acc[0] = nc_sk_dot8(nc_bf16x4(make_uint2(xv0.x, xv0.y)), nc_bf16x4(make_uint2(xv0.z, xv0.w)), w, acc[0]);
+-        const uint4 xv1 = __ldg(x0 + dx + koff);
+-        acc[1] = nc_sk_dot8(nc_bf16x4(make_uint2(xv1.x, xv1.y)), nc_bf16x4(make_uint2(xv1.z, xv1.w)), w, acc[1]);
++      if (g0 < g1) {
++        uint2 sm2_c = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g0) * 256u + lane * 8u));
++        uint32_t bp_c = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g0) * 24u + bp_off) : 0u;
++        for (uint32_t g = g0; g < g1; ++g) {
++          uint2 sm2_n; uint32_t bp_n = 0u;
++          if (g + 1u < g1) {
++            sm2_n = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g + 1u) * 256u + lane * 8u));
++            bp_n = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g + 1u) * 24u + bp_off) : 0u;
++          }
++          float w[8];
++          nc_lbf11_lane24_dec8_f_from(sm2_c, bp_c, esc_off, esc, b_base + g, lane, e_base, w);
++          const uint32_t koff = g * 32u + lane;
++          const uint4 xv0 = __ldg(x0 + koff);
++          acc[0] = nc_sk_dot8(nc_bf16x4(make_uint2(xv0.x, xv0.y)), nc_bf16x4(make_uint2(xv0.z, xv0.w)), w, acc[0]);
++          const uint4 xv1 = __ldg(x0 + dx + koff);
++          acc[1] = nc_sk_dot8(nc_bf16x4(make_uint2(xv1.x, xv1.y)), nc_bf16x4(make_uint2(xv1.z, xv1.w)), w, acc[1]);
++          sm2_c = sm2_n; bp_c = bp_n;
++        }
++      }
++    } else if constexpr (RB <= 4) {
++      const uint4* x_base0 = xp_base + static_cast<uint64_t>(r0) * x_stride_u4 + lane;
++      if (g0 < g1) {
++        uint2 sm2_c = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g0) * 256u + lane * 8u));
++        uint32_t bp_c = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g0) * 24u + bp_off) : 0u;
++        if (rn == static_cast<uint32_t>(RB)) {
++          for (uint32_t g = g0; g < g1; ++g) {
++            uint2 sm2_n; uint32_t bp_n = 0u;
++            if (g + 1u < g1) {
++              sm2_n = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g + 1u) * 256u + lane * 8u));
++              bp_n = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g + 1u) * 24u + bp_off) : 0u;
++            }
++            float w[8];
++            nc_lbf11_lane24_dec8_f_from(sm2_c, bp_c, esc_off, esc, b_base + g, lane, e_base, w);
++            const uint4* xg = x_base0 + g * 32u;
++#pragma unroll
++            for (int r = 0; r < RB; ++r) {
++              const uint4 xv = __ldg(xg + static_cast<uint32_t>(r) * x_stride_u4);
++              acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
++            }
++            sm2_c = sm2_n; bp_c = bp_n;
++          }
++        } else {
++          for (uint32_t g = g0; g < g1; ++g) {
++            uint2 sm2_n; uint32_t bp_n = 0u;
++            if (g + 1u < g1) {
++              sm2_n = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g + 1u) * 256u + lane * 8u));
++              bp_n = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g + 1u) * 24u + bp_off) : 0u;
++            }
++            float w[8];
++            nc_lbf11_lane24_dec8_f_from(sm2_c, bp_c, esc_off, esc, b_base + g, lane, e_base, w);
++            const uint4* xg = x_base0 + g * 32u;
++#pragma unroll
++            for (int r = 0; r < RB; ++r) {
++              const uint32_t dr = (static_cast<uint32_t>(r) < rn) ? static_cast<uint32_t>(r) : (rn - 1u);
++              const uint4 xv = __ldg(xg + dr * x_stride_u4);
++              acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
++            }
++            sm2_c = sm2_n; bp_c = bp_n;
++          }
++        }
+       }
+     } else {
+       const uint4* x_base0 = xp_base + static_cast<uint64_t>(r0) * x_stride_u4 + lane;
+@@ -183,7 +238,50 @@ __device__ __forceinline__ void nc_lbf11_sk4_gd_impl(
+     for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
+ 
+     const uint4* x_base0 = xp_base + static_cast<uint64_t>(r0) * k_u4 + lane;
+-    if (rn == static_cast<uint32_t>(RB)) {
++    if constexpr (RB <= 4) {
++      const uint32_t sub = lane & 3u;
++      const uint32_t bp_off = (lane >> 2) * 3u + sub;
++      if (g0 < g1) {
++        uint2 sm2_c = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g0) * 256u + lane * 8u));
++        uint32_t bp_c = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g0) * 24u + bp_off) : 0u;
++        if (rn == static_cast<uint32_t>(RB)) {
++          for (uint32_t g = g0; g < g1; ++g) {
++            uint2 sm2_n; uint32_t bp_n = 0u;
++            if (g + 1u < g1) {
++              sm2_n = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g + 1u) * 256u + lane * 8u));
++              bp_n = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g + 1u) * 24u + bp_off) : 0u;
++            }
++            float w[8];
++            nc_lbf11_lane24_dec8_f_from(sm2_c, bp_c, eo, esc, b_base + g, lane, e_base, w);
++            const uint4* xg = x_base0 + g * 32u;
++#pragma unroll
++            for (int r = 0; r < RB; ++r) {
++              const uint4 xv = __ldg(xg + static_cast<uint32_t>(r) * k_u4);
++              acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
++            }
++            sm2_c = sm2_n; bp_c = bp_n;
++          }
++        } else {
++          for (uint32_t g = g0; g < g1; ++g) {
++            uint2 sm2_n; uint32_t bp_n = 0u;
++            if (g + 1u < g1) {
++              sm2_n = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g + 1u) * 256u + lane * 8u));
++              bp_n = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g + 1u) * 24u + bp_off) : 0u;
++            }
++            float w[8];
++            nc_lbf11_lane24_dec8_f_from(sm2_c, bp_c, eo, esc, b_base + g, lane, e_base, w);
++            const uint4* xg = x_base0 + g * 32u;
++#pragma unroll
++            for (int r = 0; r < RB; ++r) {
++              const uint32_t dr = (static_cast<uint32_t>(r) < rn) ? static_cast<uint32_t>(r) : (rn - 1u);
++              const uint4 xv = __ldg(xg + dr * k_u4);
++              acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
++            }
++            sm2_c = sm2_n; bp_c = bp_n;
++          }
++        }
++      }
++    } else if (rn == static_cast<uint32_t>(RB)) {
+       for (uint32_t g = g0; g < g1; ++g) {
+         float w[8];
+         nc_lbf11_sk_dec8_f(sm, bp, eo, esc, b_base + g, lane, lane_mask, e_base, w);
+@@ -1130,3 +1228,270 @@ extern "C" __global__ void __launch_bounds__(256) nc_lbf11_lmhead_mma_sample(
+     }
+   }
+ }
++
++// =================================================================================================
++// 8. Fused 2-stage LBF11 streaming-prefetch + online-softmax Top-4 for Tree-MTP (zero FP32 logits DRAM traffic!).
++// =================================================================================================
++struct Top4PartOutSk {
++  float tv[4];
++  uint32_t ti[4];
++  float m;
++  float z;
++};
++
++struct DraftTop4OutSk {
++  uint32_t ids[4];
++  float probs[4];
++};
++
++__device__ __forceinline__ void nc_top4_ins_sk(
++    float (&tv)[4], uint32_t (&ti)[4], float v, uint32_t id) {
++  if (!nc_sk_better(v, id, tv[3], ti[3])) return;
++  if (nc_sk_better(v, id, tv[0], ti[0])) {
++    tv[3] = tv[2]; ti[3] = ti[2];
++    tv[2] = tv[1]; ti[2] = ti[1];
++    tv[1] = tv[0]; ti[1] = ti[0];
++    tv[0] = v; ti[0] = id;
++  } else if (nc_sk_better(v, id, tv[1], ti[1])) {
++    tv[3] = tv[2]; ti[3] = ti[2];
++    tv[2] = tv[1]; ti[2] = ti[1];
++    tv[1] = v; ti[1] = id;
++  } else if (nc_sk_better(v, id, tv[2], ti[2])) {
++    tv[3] = tv[2]; ti[3] = ti[2];
++    tv[2] = v; ti[2] = id;
++  } else {
++    tv[3] = v; ti[3] = id;
++  }
++}
++
++__device__ __forceinline__ void nc_online_merge_sk(float& m, float& z, float m2, float z2) {
++  if (z2 == 0.0f) return;
++  if (z == 0.0f) { m = m2; z = z2; return; }
++  if (m2 > m) {
++    z = z * expf(m - m2) + z2;
++    m = m2;
++  } else {
++    z = z + z2 * expf(m2 - m);
++  }
++}
++
++template <int RB>
++__device__ __forceinline__ void nc_lbf11_top4_part_impl(
++    const __nv_bfloat16* __restrict__ X,
++    const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ esc_off, const uint8_t* __restrict__ esc,
++    const uint32_t* __restrict__ row_lut,
++    Top4PartOutSk* __restrict__ parts,
++    DenseArgs a, uint32_t e_base) {
++  __shared__ float s_tv[4][RB][4];
++  __shared__ uint32_t s_ti[4][RB][4];
++  __shared__ float s_m[4][RB];
++  __shared__ float s_z[4][RB];
++
++  const uint32_t tid = threadIdx.x;
++  const uint32_t sg = tid >> 5;
++  const uint32_t lane = tid & 31u;
++  const uint32_t G = a.K >> 8;
++  const uint32_t sub = lane & 3u;
++  const uint32_t bp_off = (lane >> 2) * 3u + sub;
++
++  const uint32_t blk_rows = (a.N + gridDim.x - 1u) / gridDim.x;
++  const uint32_t row_beg = blockIdx.x * blk_rows;
++  const uint32_t row_end = (row_beg + blk_rows < a.N) ? (row_beg + blk_rows) : a.N;
++  const uint32_t x_stride_u4 = a.x_stride >> 3;
++  const uint4* x_base0 = reinterpret_cast<const uint4*>(X) + lane;
++  const uint32_t rn = (a.rows < static_cast<uint32_t>(RB)) ? a.rows : static_cast<uint32_t>(RB);
++  const bool owns_row = (lane < rn);
++
++  float tv[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
++  uint32_t ti[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
++  float m = -INFINITY;
++  float z = 0.0f;
++
++  for (uint32_t n = row_beg + sg; n < row_end; n += 4u) {
++    const uint64_t b_base = static_cast<uint64_t>(n) * G;
++    float acc[RB];
++#pragma unroll
++    for (int r = 0; r < RB; ++r) acc[r] = 0.0f;
++
++    if (G > 0u) {
++      uint2 sm2_c = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + b_base * 256u + lane * 8u));
++      uint32_t bp_c = (sub < 3u) ? nc_ld_stream_u32(bp + b_base * 24u + bp_off) : 0u;
++      if (rn == static_cast<uint32_t>(RB)) {
++        for (uint32_t g = 0u; g < G; ++g) {
++          uint2 sm2_n; uint32_t bp_n = 0u;
++          if (g + 1u < G) {
++            sm2_n = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g + 1u) * 256u + lane * 8u));
++            bp_n = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g + 1u) * 24u + bp_off) : 0u;
++          }
++          float w[8];
++          nc_lbf11_lane24_dec8_f_from(sm2_c, bp_c, esc_off, esc, b_base + g, lane, e_base, w);
++          const uint4* xg = x_base0 + g * 32u;
++#pragma unroll
++          for (int r = 0; r < RB; ++r) {
++            const uint4 xv = __ldg(xg + static_cast<uint32_t>(r) * x_stride_u4);
++            acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
++          }
++          sm2_c = sm2_n; bp_c = bp_n;
++        }
++      } else {
++        for (uint32_t g = 0u; g < G; ++g) {
++          uint2 sm2_n; uint32_t bp_n = 0u;
++          if (g + 1u < G) {
++            sm2_n = nc_ld_stream_u2(reinterpret_cast<const uint2*>(sm + (b_base + g + 1u) * 256u + lane * 8u));
++            bp_n = (sub < 3u) ? nc_ld_stream_u32(bp + (b_base + g + 1u) * 24u + bp_off) : 0u;
++          }
++          float w[8];
++          nc_lbf11_lane24_dec8_f_from(sm2_c, bp_c, esc_off, esc, b_base + g, lane, e_base, w);
++          const uint4* xg = x_base0 + g * 32u;
++#pragma unroll
++          for (int r = 0; r < RB; ++r) {
++            const uint32_t dr = (static_cast<uint32_t>(r) < rn) ? static_cast<uint32_t>(r) : (rn - 1u);
++            const uint4 xv = __ldg(xg + dr * x_stride_u4);
++            acc[r] = nc_sk_dot8(nc_bf16x4(make_uint2(xv.x, xv.y)), nc_bf16x4(make_uint2(xv.z, xv.w)), w, acc[r]);
++          }
++          sm2_c = sm2_n; bp_c = bp_n;
++        }
++      }
++    }
++
++    float my_v = -INFINITY;
++#pragma unroll
++    for (int r = 0; r < RB; ++r) {
++      const float v = nc_warp_sum(acc[r]);
++      if (lane == static_cast<uint32_t>(r)) my_v = v;
++    }
++    if (owns_row) {
++      const uint32_t id = (row_lut != nullptr) ? __ldg(row_lut + n) : n;
++      if (z == 0.0f) {
++        m = my_v;
++        z = 1.0f;
++      } else if (my_v > m) {
++        z = z * expf(m - my_v) + 1.0f;
++        m = my_v;
++      } else {
++        z += expf(my_v - m);
++      }
++      nc_top4_ins_sk(tv, ti, my_v, id);
++    }
++  }
++
++  if (owns_row) {
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++      s_tv[sg][lane][k] = tv[k];
++      s_ti[sg][lane][k] = ti[k];
++    }
++    s_m[sg][lane] = m;
++    s_z[sg][lane] = z;
++  }
++  __syncthreads();
++
++  if (tid < rn) {
++    float rv[4] = { s_tv[0][tid][0], s_tv[0][tid][1], s_tv[0][tid][2], s_tv[0][tid][3] };
++    uint32_t ri[4] = { s_ti[0][tid][0], s_ti[0][tid][1], s_ti[0][tid][2], s_ti[0][tid][3] };
++    float rm = s_m[0][tid];
++    float rz = s_z[0][tid];
++#pragma unroll
++    for (int w = 1; w < 4; ++w) {
++#pragma unroll
++      for (int k = 0; k < 4; ++k) {
++        nc_top4_ins_sk(rv, ri, s_tv[w][tid][k], s_ti[w][tid][k]);
++      }
++      nc_online_merge_sk(rm, rz, s_m[w][tid], s_z[w][tid]);
++    }
++    Top4PartOutSk out_p;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++      out_p.tv[k] = rv[k];
++      out_p.ti[k] = ri[k];
++    }
++    out_p.m = rm;
++    out_p.z = rz;
++    parts[static_cast<uint64_t>(tid) * gridDim.x + blockIdx.x] = out_p;
++  }
++}
++
++extern "C" __global__ void __launch_bounds__(128, 6) nc_lbf11_top4_part_r1(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, const uint32_t* __restrict__ lut,
++    Top4PartOutSk* __restrict__ parts, DenseArgs a, uint32_t e_base) {
++  nc_lbf11_top4_part_impl<1>(X, sm, bp, eo, esc, lut, parts, a, e_base);
++}
++extern "C" __global__ void __launch_bounds__(128, 6) nc_lbf11_top4_part_r2(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, const uint32_t* __restrict__ lut,
++    Top4PartOutSk* __restrict__ parts, DenseArgs a, uint32_t e_base) {
++  nc_lbf11_top4_part_impl<2>(X, sm, bp, eo, esc, lut, parts, a, e_base);
++}
++extern "C" __global__ void __launch_bounds__(128, 5) nc_lbf11_top4_part_r4(
++    const __nv_bfloat16* __restrict__ X, const uint8_t* __restrict__ sm, const uint32_t* __restrict__ bp,
++    const uint32_t* __restrict__ eo, const uint8_t* __restrict__ esc, const uint32_t* __restrict__ lut,
++    Top4PartOutSk* __restrict__ parts, DenseArgs a, uint32_t e_base) {
++  nc_lbf11_top4_part_impl<4>(X, sm, bp, eo, esc, lut, parts, a, e_base);
++}
++
++extern "C" __global__ void __launch_bounds__(256) nc_lbf11_top4_join(
++    const Top4PartOutSk* __restrict__ parts,
++    DraftTop4OutSk* __restrict__ out,
++    uint32_t n_parts) {
++  __shared__ float s_tv[256][4];
++  __shared__ uint32_t s_ti[256][4];
++  __shared__ float s_m[256];
++  __shared__ float s_z[256];
++
++  const uint32_t row = blockIdx.x;
++  const uint32_t tid = threadIdx.x;
++  float tv[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
++  uint32_t ti[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
++  float m = -INFINITY;
++  float z = 0.0f;
++
++  if (tid < n_parts) {
++    const Top4PartOutSk p = parts[static_cast<uint64_t>(row) * n_parts + tid];
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++      tv[k] = p.tv[k];
++      ti[k] = p.ti[k];
++    }
++    m = p.m;
++    z = p.z;
++  }
++#pragma unroll
++  for (int k = 0; k < 4; ++k) {
++    s_tv[tid][k] = tv[k];
++    s_ti[tid][k] = ti[k];
++  }
++  s_m[tid] = m;
++  s_z[tid] = z;
++  __syncthreads();
++
++  for (uint32_t step = 128u; step > 0u; step >>= 1) {
++    if (tid < step) {
++#pragma unroll
++      for (int k = 0; k < 4; ++k) {
++        nc_top4_ins_sk(tv, ti, s_tv[tid + step][k], s_ti[tid + step][k]);
++      }
++      nc_online_merge_sk(m, z, s_m[tid + step], s_z[tid + step]);
++#pragma unroll
++      for (int k = 0; k < 4; ++k) {
++        s_tv[tid][k] = tv[k];
++        s_ti[tid][k] = ti[k];
++      }
++      s_m[tid] = m;
++      s_z[tid] = z;
++    }
++    __syncthreads();
++  }
++
++  if (tid == 0u) {
++    DraftTop4OutSk res;
++    const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++      res.ids[k] = ti[k];
++      res.probs[k] = (z > 0.0f) ? (expf(tv[k] - m) * inv_z) : 0.0f;
++    }
++    out[row] = res;
++  }
++}
+diff --git a/zig/src/families/nemochonk/cuda/backend_helpers.zig b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+index 56eff7a4..ebc9b855 100644
+--- a/zig/src/families/nemochonk/cuda/backend_helpers.zig
++++ b/zig/src/families/nemochonk/cuda/backend_helpers.zig
+@@ -21,20 +21,20 @@ pub const Slot = struct {
+     vis: vision.SlotState = .{},
+ };
+ 
+-// Calibrated GB10 verify window costs (ms) for Config C (pure SK + L1::no_allocate + W2StripeK32 MXFP4).
++// Calibrated GB10 verify window costs (ms) for Config C (pure SK + L1::no_allocate + g+1 prefetch + W2StripeK32 MXFP4).
+ pub const mtp_window_costs = [_]lanes.config.Cost{
+-    .{ .width = 1, .ms = 32.13 },
+-    .{ .width = 2, .ms = 34.41 },
+-    .{ .width = 3, .ms = 36.78 },
+-    .{ .width = 4, .ms = 38.55 },
+-    .{ .width = 5, .ms = 40.56 },
+-    .{ .width = 6, .ms = 42.35 },
+-    .{ .width = 7, .ms = 44.15 },
+-    .{ .width = 8, .ms = 45.94 },
+-    .{ .width = 12, .ms = 55.77 },
+-    .{ .width = 16, .ms = 65.07 },
++    .{ .width = 1, .ms = 32.03 },
++    .{ .width = 2, .ms = 34.50 },
++    .{ .width = 3, .ms = 36.70 },
++    .{ .width = 4, .ms = 38.58 },
++    .{ .width = 5, .ms = 40.48 },
++    .{ .width = 6, .ms = 42.31 },
++    .{ .width = 7, .ms = 44.14 },
++    .{ .width = 8, .ms = 45.97 },
++    .{ .width = 12, .ms = 55.64 },
++    .{ .width = 16, .ms = 64.21 },
+ };
+-pub const mtp_prior = [_]f64{ 0.56, 0.36, 0.24, 0.16 };
++pub const mtp_prior = [_]f64{ 0.56, 0.36, 0.24, 0.16, 0.11, 0.08, 0.06 };
+ 
+ pub fn greedy(values: []const f32) u32 {
+     var best: f32 = -std.math.inf(f32);
+@@ -110,10 +110,11 @@ pub fn modelFacts(streams: u32, logits_rows_max: u32, max_rows: usize, use_mtp:
+         f.mtp = true;
+         f.speculate = true;
+         f.speculate_early = false;
+-        f.plain_guard = true;
++        f.plain_guard = false;
+         f.draft_streams = true;
+-        f.drafts = 3;
+-        f.mtp_step_ms = 1.50;
++        f.drafts = 7;
++        f.shared_mtp_cap = 3;
++        f.mtp_step_ms = 1.40;
+         f.window_costs = &mtp_window_costs;
+         f.draft_prior = &mtp_prior;
+     }
+diff --git a/zig/src/families/nemochonk/cuda/dflash2.zig b/zig/src/families/nemochonk/cuda/dflash2.zig
+index 5361e927..b2a30c9b 100644
+--- a/zig/src/families/nemochonk/cuda/dflash2.zig
++++ b/zig/src/families/nemochonk/cuda/dflash2.zig
+@@ -32,15 +32,15 @@ const verify_window_costs = [_]lanes.config.Cost{
+ 
+ // Measured Config C verify window costs (ms) on DGX Spark GB10.
+ const gb10_verify_window_costs = [_]lanes.config.Cost{
+-    .{ .width = 1, .ms = 32.13 },
+-    .{ .width = 2, .ms = 34.41 },
+-    .{ .width = 3, .ms = 36.78 },
+-    .{ .width = 4, .ms = 38.55 },
+-    .{ .width = 5, .ms = 40.56 },
+-    .{ .width = 6, .ms = 42.35 },
+-    .{ .width = 8, .ms = 45.94 },
+-    .{ .width = 12, .ms = 55.77 },
+-    .{ .width = 16, .ms = 65.07 },
++    .{ .width = 1, .ms = 32.03 },
++    .{ .width = 2, .ms = 34.50 },
++    .{ .width = 3, .ms = 36.70 },
++    .{ .width = 4, .ms = 38.58 },
++    .{ .width = 5, .ms = 40.48 },
++    .{ .width = 6, .ms = 42.31 },
++    .{ .width = 8, .ms = 45.97 },
++    .{ .width = 12, .ms = 55.64 },
++    .{ .width = 16, .ms = 64.21 },
+ };
+ 
+ const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.16 };
+diff --git a/zig/src/families/nemochonk/cuda/forward.zig b/zig/src/families/nemochonk/cuda/forward.zig
+index 950c2ec4..1f141add 100644
+--- a/zig/src/families/nemochonk/cuda/forward.zig
++++ b/zig/src/families/nemochonk/cuda/forward.zig
+@@ -346,13 +346,17 @@ pub fn encodeMtpTop4(
+     const dh = dh_full.sliceRows(0, dv);
+     const score_rows: u32 = if (absorb_h_final) 1 else rows;
+     const score_h = if (absorb_h_final) sc.ref("mtp_h_out").at(@as(usize, rows - 1) * H * 2) else sc.ref("mtp_h_out");
+-    try k.dense(s, score_h, dh, sc.ref("logits"), true, .{
++    const da = kernels.DenseArgs{
+         .K = @intCast(H),
+         .N = dv,
+         .rows = score_rows,
+         .x_stride = @intCast(H),
+         .y_stride = dv,
+-    });
++    };
++    if (dh == .lbf11 and score_rows <= 4) {
++        if (try k.lbf11Top4Softmax(s, score_h, dh.lbf11, m.head.draft_lut, sc.ref("argmax_part"), sc.ref("draft_top4"), da)) return;
++    }
++    try k.dense(s, score_h, dh, sc.ref("logits"), true, da);
+     try k.draftTop4Softmax(s, sc.ref("logits"), m.head.draft_lut, sc.ref("draft_top4"), score_rows, dv, dv);
+ }
+ 
+diff --git a/zig/src/families/nemochonk/cuda/kernel_types.zig b/zig/src/families/nemochonk/cuda/kernel_types.zig
+index bba8ee57..0c8ee465 100644
+--- a/zig/src/families/nemochonk/cuda/kernel_types.zig
++++ b/zig/src/families/nemochonk/cuda/kernel_types.zig
+@@ -30,6 +30,8 @@ pub const Lbf11GemvSet = struct {
+     lmh_mma: cuda.Function,
+     lmh_mma_sample: cuda.Function,
+     lmh_join_mr: cuda.Function,
++    top4_part: [3]cuda.Function, // r1, r2, r4
++    top4_join: cuda.Function,
+ };
+ 
+ pub const Ref = struct {
+diff --git a/zig/src/families/nemochonk/cuda/kernels.zig b/zig/src/families/nemochonk/cuda/kernels.zig
+index c0f65c2f..d65da7ac 100644
+--- a/zig/src/families/nemochonk/cuda/kernels.zig
++++ b/zig/src/families/nemochonk/cuda/kernels.zig
+@@ -320,6 +320,12 @@ pub const Kernels = struct {
+                 .lmh_mma = try m_sk.function("nc_lbf11_lmhead_mma_argmax"),
+                 .lmh_mma_sample = try m_sk.function("nc_lbf11_lmhead_mma_sample"),
+                 .lmh_join_mr = try m_sk.function("nc_lbf11_lmhead_argmax_join_mr"),
++                .top4_part = .{
++                    try m_sk.function("nc_lbf11_top4_part_r1"),
++                    try m_sk.function("nc_lbf11_top4_part_r2"),
++                    try m_sk.function("nc_lbf11_top4_part_r4"),
++                },
++                .top4_join = try m_sk.function("nc_lbf11_top4_join"),
+             },
+             .lbf11_gate_down = .{
+                 try m_lg.function("nc_lbf11_gate_down_r1"), try m_lg.function("nc_lbf11_gate_down_r2"),
+@@ -638,6 +644,9 @@ pub const Kernels = struct {
+         args.add(stride);
+         try launch(k.draft_top4_softmax, .{ .grid = .{ .x = rows }, .block = .{ .x = 256 } }, s, &args);
+     }
++    pub fn lbf11Top4Softmax(k: *const Kernels, s: Stream, x: Ref, w: Lbf11Weight, row_lut: ?Ref, parts: Ref, out: Ref, da: DenseArgs) !bool {
++        return dense_ops.lbf11Top4Softmax(k, s, x, w, row_lut, parts, out, da);
++    }
+ 
+     pub fn gatherBf16Rows(k: *const Kernels, s: Stream, src: Ref, row_idx: Ref, dst: Ref, n_rows: u32, D: u32) !void {
+         if (n_rows == 0) return;
+diff --git a/zig/src/families/nemochonk/cuda/kernels_dense.zig b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+index 5c218ad0..4709c2b4 100644
+--- a/zig/src/families/nemochonk/cuda/kernels_dense.zig
++++ b/zig/src/families/nemochonk/cuda/kernels_dense.zig
+@@ -554,4 +554,37 @@ pub const Ops = struct {
+         try launch(k.argmax_join, .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } }, s, &aj);
+         return true;
+     }
++
++    pub fn lbf11Top4Softmax(
++        k: anytype,
++        s: Stream,
++        x: Ref,
++        w: Lbf11Weight,
++        row_lut: ?Ref,
++        parts: Ref,
++        out: Ref,
++        da: DenseArgs,
++    ) !bool {
++        if (da.rows == 0 or da.rows > 4 or da.K % 256 != 0) return false;
++        const n_parts: u32 = 256;
++        const lut_ptr: u64 = if (row_lut) |r| r.ptr else 0;
++        const fn_p = if (da.rows == 1) k.lbf11.top4_part[0] else if (da.rows == 2) k.lbf11.top4_part[1] else k.lbf11.top4_part[2];
++        var a = Args{};
++        a.add(x.ptr);
++        a.add(w.sm.ptr);
++        a.add(w.bp.ptr);
++        a.add(w.esc_off.ptr);
++        a.add(w.esc.ptr);
++        a.add(lut_ptr);
++        a.add(parts.ptr);
++        a.add(da);
++        a.add(w.e_base);
++        try launch(fn_p, .{ .grid = .{ .x = n_parts }, .block = .{ .x = 128 } }, s, &a);
++        var aj = Args{};
++        aj.add(parts.ptr);
++        aj.add(out.ptr);
++        aj.add(n_parts);
++        try launch(k.lbf11.top4_join, .{ .grid = .{ .x = da.rows }, .block = .{ .x = 256 } }, s, &aj);
++        return true;
++    }
+ };
+diff --git a/zig/src/families/nemochonk/cuda/serve_engine.zig b/zig/src/families/nemochonk/cuda/serve_engine.zig
+index 6886c966..460461d9 100644
+--- a/zig/src/families/nemochonk/cuda/serve_engine.zig
++++ b/zig/src/families/nemochonk/cuda/serve_engine.zig
+@@ -271,6 +271,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+     const env = @import("sys").environment;
+     const use_mtp = o.drafts and !use_dflash2 and (env.read(bool, "TF_NEMOCHONK_MTP", c.mtp != null) catch (c.mtp != null));
+     const use_shortlist = env.read(bool, "TF_NEMOCHONK_SHORTLIST", true) catch true;
++    const use_mtp_tree = env.read(bool, "TF_NEMOCHONK_MTP_TREE", true) catch true;
+     const use_graphs = env.read(bool, "TF_NEMOCHONK_GRAPHS", true) catch true;
+     const dev_ord: c_int = @intCast(o.device orelse 0);
+ 
+@@ -311,6 +312,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+         vis_tokens,
+     );
+     const m = h.be_impl.?;
++    m.use_tree = use_mtp and use_mtp_tree;
+     if (drafter_dir) |ddir| {
+         const df2_short_v: u32 = blk: {
+             const raw = env.rawText("TF_NEMOCHONK_DF2_SHORTLIST_VOCAB") orelse break :blk 32768;
+@@ -352,7 +354,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
+ 
+     const active_backend = if (h.drafted) |*dr| dr.backend() else m.backend();
+     const model_facts = if (h.drafted) |*dr| dr.facts(m.facts()) else m.facts();
+-    const max_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) 3 else 0;
++    const max_drafts: u32 = if (use_dflash2) family.backend.window - 1 else if (use_mtp) 7 else 0;
+     h.config = try lanes.Config.init(gpa, model_facts, family.backend.window, max_drafts);
+     h.clock = .{ .io = io };
+     h.core = lanes.Engine.init(gpa, &h.config.?, active_backend, h.clock.clock());
+diff --git a/zig/src/families/nemochonk/cuda/tree_draft.zig b/zig/src/families/nemochonk/cuda/tree_draft.zig
+index 99093f37..15aa9b15 100644
+--- a/zig/src/families/nemochonk/cuda/tree_draft.zig
++++ b/zig/src/families/nemochonk/cuda/tree_draft.zig
+@@ -12,8 +12,8 @@ const Ref = kernels.Ref;
+ 
+ // Measured GB10 target verify latency (ms) by rows = 1 + M_draft (bit-exact LBF11-Lane24 + SK=16 W2StripeK32 MXFP4 + CUDA Graphs).
+ pub const verify_ms = [17]f32{
+-    31.94, 31.94, 34.39, 36.76, 38.62, 40.54, 42.28, 44.03, 45.77,
+-    48.22, 50.68, 53.13, 55.58, 57.94, 60.30, 62.66, 65.02,
++    32.03, 32.03, 34.50, 36.70, 38.58, 40.48, 42.31, 44.14, 45.97,
++    48.39, 50.81, 53.22, 55.64, 57.78, 59.93, 62.07, 64.21,
+ };
+ 
+ pub const TreeConfig = struct {
+@@ -189,7 +189,7 @@ pub fn absorbAndDraftTree(
+     var next_kv_slot: u32 = 0;
+     var next_h_slot: u32 = 1;
+     var depth: u32 = 1;
+-    var draft_ms: f32 = 1.65;
++    var draft_ms: f32 = 1.40;
+     const exp_cap: u32 = @min(@max(cfg.expand_max, 1), 4);
+ 
+     while (depth < cfg.max_depth and f_len > 0 and next_kv_slot < 15 and next_h_slot < 16) : (depth += 1) {
+@@ -232,7 +232,7 @@ pub fn absorbAndDraftTree(
+         try d.check(d.api.cuMemcpyDtoHAsync_v2(h_top.ptr, sc.draft_top4.ptr, expand_n * @sizeOf(kernels.DraftTop4Out), s.handle), "cuMemcpyDtoHAsync");
+         try s.synchronize();
+         plan.levels_run += 1;
+-        draft_ms += 1.45;
++        draft_ms += 1.35;
+ 
+         var nxt: [16]NodeMeta = undefined;
+         var n_nxt: usize = 0;
+@@ -348,14 +348,16 @@ pub fn runDraftSlot(
+     }
+     if (use_tree and depth >= 2 and m.head.draft_lm_head != null) {
+         const plan = try absorbAndDraftTree(m, k, st, sc, s, slot, sync_ids, mtp_start, .{
+-            .max_nodes = @min(depth, 7),
++            .max_nodes = 7,
+         }, graphs);
+-        rec.mtp_pos = mtp_start + sync_rows;
+-        rec.held_count = plan.len;
+-        rec.held_is_tree = (plan.len > 1);
+-        @memcpy(rec.held[0..plan.len], plan.tokens[0..plan.len]);
+-        @memcpy(rec.held_parents[0..plan.len], plan.parents[0..plan.len]);
+-        return;
++        if (plan.len > 0) {
++            rec.mtp_pos = mtp_start + sync_rows;
++            rec.held_count = plan.len;
++            rec.held_is_tree = true;
++            @memcpy(rec.held[0..plan.len], plan.tokens[0..plan.len]);
++            @memcpy(rec.held_parents[0..plan.len], plan.parents[0..plan.len]);
++            return;
++        }
+     }
+ 
+     const extra_steps: u32 = if (depth > 1) depth - 1 else 0;
+diff --git a/zig/src/platform/environment_nemochonk.zig b/zig/src/platform/environment_nemochonk.zig
+index 4a16482d..b5545723 100644
+--- a/zig/src/platform/environment_nemochonk.zig
++++ b/zig/src/platform/environment_nemochonk.zig
+@@ -5,6 +5,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_NEMOCHONK_PRIVATE_EXPERTS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 1 when host RAM >= 128 GiB)" },
+     .{ .name = "TF_NEMOCHONK_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_NEMOCHONK_SHORTLIST", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1)" },
++    .{ .name = "TF_NEMOCHONK_MTP_TREE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; adaptive cost-pruned Tree-MTP for lone greedy streams)" },
+     .{ .name = "TF_NEMOCHONK_DF2_GB10_COSTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; uses GB10-calibrated verify cost curve for DFlash2)" },
+     .{ .name = "TF_NEMOCHONK_DF2_SHORTLIST_VOCAB", .scope = .cuda, .kind = .u32, .min = 2048, .max = 65536, .forms = "2048..65536 (default 32768)" },
+     .{ .name = "TF_NEMOCHONK_DF2_QUANT", .scope = .cuda, .kind = .word, .words = &.{ "lbf11", "q8", "q4", "q4h8" }, .forms = "lbf11, q8, q4, or q4h8 (default lbf11; draft-side only, target verify stays exact)" },
+@@ -24,6 +25,8 @@ pub fn cases(comptime Case: type) []const Case {
+         .{ .name = "TF_NEMOCHONK_GRAPHS", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_SHORTLIST", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_SHORTLIST", .raw = "1", .n = 1 },
++        .{ .name = "TF_NEMOCHONK_MTP_TREE", .raw = "0", .n = 0 },
++        .{ .name = "TF_NEMOCHONK_MTP_TREE", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_DFLASH2_SHORTLIST", .raw = "0", .n = 0 },
+         .{ .name = "TF_NEMOCHONK_DFLASH2_SHORTLIST", .raw = "1", .n = 1 },
+         .{ .name = "TF_NEMOCHONK_DFLASH2_LBF11_NAX", .raw = "0", .n = 0 },

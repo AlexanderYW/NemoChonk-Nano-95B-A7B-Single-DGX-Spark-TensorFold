@@ -67,7 +67,46 @@ prompt-cache parity).*
 | `q8`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs | 4.47 ms | 1.63 GiB | 36.8 / 81.4 | 37.4 / 75.3 | **36.2** / 88.0 | 47.9 / 85.1 | **8/8 PASS** |
 | `q4`, `16384`, `gb10_costs=1` | 7.54 ms | 1.13 GiB | 32.4 / 81.4 | 33.4 / 74.1 | 31.0 / 97.5 | 42.0 / 85.0 | 7/8 PASS\* |
 
-**`DRAFTS=mtp` with the full patch stack (`0001`–`0005`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 3-run, `8/8 ALL PASSED` on `tools/check.py`\*):**
+**`DRAFTS=mtp` with the full patch stack (`0001`–`0007`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 5-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`):**
+- `prose_greedy`: **43.9 tok/s** (1s med, peak 45.7) / **106.7 tok/s** (4s med, peak 116.8)
+- `prose_sampled`: **41.2 tok/s** (1s med, peak 41.8) / **102.2 tok/s** (4s med, peak 106.8)
+- `code_python`: **45.9 tok/s** (1s med, peak 46.3) / **116.6 tok/s** (4s med, peak 125.0)
+- `reasoning`: **51.2 tok/s** (1s med, peak 52.9) / **130.3 tok/s** (4s med, peak 133.4)
+- **MEAN:** **45.6 tok/s** (1s med, **+2.7%** vs `0006` `44.4`) / **113.9 tok/s** (4s med, vs `0006` `115.2`) · Cold prefill (9,019 tokens): **2,362 tok/s** (`3.82s`; **2,440 tok/s** / `3.70s` on `DFlash2`)
+
+**`DRAFTS=dflash2` with the full patch stack (`0001`–`0007`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, `block_ms=2.68 ms`, 3-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`):**
+- `prose_greedy`: **39.9 tok/s** (1s med) / **97.8 tok/s** (4s med)
+- `prose_sampled`: **40.8 tok/s** (1s med) / **97.0 tok/s** (4s med)
+- `code_python`: **37.1 tok/s** (1s med) / **97.8 tok/s** (4s med)
+- `reasoning`: **50.9 tok/s** (1s med) / **101.0 tok/s** (4s med)
+- **MEAN:** **42.2 tok/s** (1s med) / **98.4 tok/s** (4s med)
+
+**What [`patches/0007-sm121-sk-prefetch-w2-spill-tree-mtp-fused-top4.patch`](patches/0007-sm121-sk-prefetch-w2-spill-tree-mtp-fused-top4.patch) landed (0 B extra target VRAM, 100% lossless target verify):**
+- **`RB <= 4` `g+1` streaming prefetch & `W2StripeK32` `rn=8` spill fix (`nc_lbf11_sk.cu`, `nc_experts_dec.cu`):** Software-pipelines the next `g+1` `sm2`/`bp` streaming load in `nc_lbf11_sk_gemv_impl` and `nc_lbf11_sk4_gd_impl` (`RB <= 4`, `0B` spill), and hoists `sc_pair` after the inner `while (nz_mask != 0u)` loop in `nc_w2_kmaj_run8` (dropping `nc_xp_w2_rp8_gt4` from `16B stack / 20B store / 72B load` to **`0B stack / 0B spill`**). Cuts target verify `T=1: 32.13 → 32.03 ms` and `T=16: 65.07 → 64.21 ms` (**−0.86 ms**).
+- **Adaptive Tree-MTP unlock + fused 2-stage LBF11 Top-4 softmax (`nc_lbf11_sk.cu`, `kernel_types.zig`, `kernels.zig`, `kernels_dense.zig`, `forward.zig`, `tree_draft.zig`, `serve_engine.zig`, `environment_nemochonk.zig`):** Enables `TF_NEMOCHONK_MTP_TREE=1` by default for lone greedy streams (`f.drafts = 7`, `f.shared_mtp_cap = 3`, 7-entry `mtp_prior`, fixing `runDraftSlot` to pass `.max_nodes = 7` and `held_is_tree = true` when `plan.len > 0` to prevent the earlier `NemochonkWindow` mismatch). Adds `nc_lbf11_top4_part_r1/r2/r4` + `nc_lbf11_top4_join` (67/77/92/39 regs, **`0B` spill**, exact ids & probs `< 1e-5` vs `dense` + `draftTop4Softmax` in `--selftest`), eliminating FP32 logits DRAM traffic on every Tree-MTP level. Lifts `code_python 1s` **+7.5%** (`42.7 → 45.9 tok/s`, peak `46.3`) and `prose_greedy 1s` (`42.7 → 43.9 tok/s`, peak `45.7`).
+- **4-stream MTP `plain_guard = false` & recalibrated GB10 verify costs (`backend_helpers.zig`, `tree_draft.zig`, `dflash2.zig`):** Disables online `plain_guard` calibration on MTP only (keeps DFlash2 `.plain_guard = true`), eliminating the bimodal trap where 4-stream `prose_greedy`/`code_python` snapped to plain `~100–101 tok/s` (`4s` MEAN rebounded **`106.0 → 113.9 tok/s`**, `reasoning 4s` **`130.3 tok/s`**), and updates `mtp_window_costs`, `verify_ms`, `gb10_verify_window_costs`, and `f.mtp_step_ms = 1.40`.
+
+**`DRAFTS=mtp` with `0001`–`0006` (previous official image `nvcc 13.3`, `VISION=1`, 3-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`):**
+- `prose_greedy`: **42.7 tok/s** (1s med, peak 45.6) / **115.6 tok/s** (4s med, peak 128.7)
+- `prose_sampled`: **40.2 tok/s** (1s med, peak 41.5) / **96.8 tok/s** (4s med, peak 108.4)
+- `code_python`: **42.7 tok/s** (1s med, peak 43.1) / **125.1 tok/s** (4s med, peak 131.5)
+- `reasoning`: **52.1 tok/s** (1s med, peak 54.0) / **123.4 tok/s** (4s med, peak 138.3)
+- **MEAN:** **44.4 tok/s** (1s med) / **115.2 tok/s** (4s med) · Cold prefill (9,019 tokens): **2,384 tok/s** (`3.78s`; **2,453 tok/s** / `3.68s` on `DFlash2`)
+
+**`DRAFTS=dflash2` with the full patch stack (`0001`–`0006`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, `block_ms=2.68 ms`, 3-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`\*):**
+- `prose_greedy`: **40.9 tok/s** (1s med, peak 42.2) / **96.0 tok/s** (4s med, peak 97.0)
+- `prose_sampled`: **41.7 tok/s** (1s med, peak 41.8) / **94.4 tok/s** (4s med, peak 95.8)
+- `code_python`: **37.8 tok/s** (1s med, peak 37.8) / **104.1 tok/s** (4s med, peak 105.3)
+- `reasoning`: **50.4 tok/s** (1s med, peak 51.1) / **107.4 tok/s** (4s med, peak 114.8)
+- **MEAN:** **42.7 tok/s** (1s med) / **100.5 tok/s** (4s med)
+
+**What [`patches/0006-sm121-l1-stream-xp-prefetch-df2-batch-graph.patch`](patches/0006-sm121-l1-stream-xp-prefetch-df2-batch-graph.patch) landed (0 B extra target VRAM, 100% lossless target verify):**
+- **SM12.1 streaming weight cache hints (`ld.global.nc.L1::no_allocate`, `nc_common.cuh`, `nc_dense_common.cuh`, `nc_lbf11_sk.cu`, `nc_lbf11_gemv.cu`, `nc_experts_dec.cu`):** Adds zero-policy-register `nc_ld_stream_u8/u16/u32/u2/u4` (`#if __CUDA_ARCH__ >= 1200`, `__ldg` fallback) on streaming weight reads (`sm`, `bp`, `esc_off`, `esc`, `w1p`, `w1s`, `w2p`; keeps `__ldg` on `w2s` `sc_pair`), plus hoisted `x_base0` and clamp-free `if (rn == RB)` fast paths across `sk_gemv_impl`, `sk4_gd_impl`, `lmhead_reg_impl`, and `lmhead_sample_reg_impl` (`0B` spills across `nc_lbf11_sk.cu`). Cuts `xp_w2` **−57%** at `r=1` (`1.45 → 0.62 ms`), **−28%** at `r=8` (`5.55 → 3.95 ms`), **−24%** at `r=12` (`7.13 → 5.41 ms`), and **−27%** at `r=16` (`8.35 → 6.12 ms`).
+- **1-group software-pipelined `nc_xp_w1_r1` streaming prefetch (`nc_experts_dec.cu`):** Pre-issues next `g+8` MXFP4 weight/scale streaming loads across `K=768` (`64 regs`, `0B` spill), improving `xp_w1 r=1` (`2.31 → 2.24 ms`) and `MTP r=1 body` (`0.75 → 0.65 ms`).
+- **DFlash2 `MR=1`/`MR=4` MMA specialization + batched `topk32`/`treeWalk`/`walk` + 4-stream `encodeBlockBatch` CUDA Graph (`nc_dflash2.cu`, `nc_route.cu`, `dflash2*.zig`):** Splits `nc_df2_q_mma_impl<IS_Q4, MR>` into overlapped `MR=1` (`m16`, `5<=rows<=16`) and `MR=4` (`64` rows/CTA) with streaming `Wq`/`Wsc` loads (`0B` spill), adds 1-launch batched `nc_df2_topk32_part_batch`, `nc_df2_tree_walk_batch` (`0B` spill), and `nc_df2_walk_batch` (`0B` spill), and caches 4-stream `encodeBlockBatch` in `BatchGraphKey`. Cuts `block_ms` **−13.0%** (`3.08 → 2.68 ms` under `nvcc 13.3`).
+- **Pure 0-ULP `SK` decode/verify dispatch & recalibrated cost curves (`kernels_dense.zig`, `backend_helpers.zig`, `dflash2.zig`):** Keeps all `rows <= 16` target projections and `lmheadArgmaxR1` (`UTF8_64K` `1.45 ms` vs `2.83 ms` on `lmh_mma`) on exact 0-ULP `SK` (while upgrading `nc_lbf11_mma_*` and adding `nc_lbf11_lmhead_mma_sample`, `0B` spill, for prefill/selftest). Apples-to-apples 3-run median under host `nvcc 13.0` vs `0005`: **MTP `42.7/116.3 → 45.5/117.6` (+6.6% 1s / +1.1% 4s)**, **DFlash2 `41.8/94.8 → 42.5/101.0` (+1.7% 1s / +6.5% 4s)**.
+
+**`DRAFTS=mtp` with `0001`–`0005` (previous official image `nvcc 13.3`, `VISION=1`, 3-run 1s / 1-run 4s, `8/8 ALL PASSED`):**
 - `prose_greedy`: **43.3 tok/s** (1s) / **117.3 tok/s** (4s agg) *(was 41.0 / 93.1 on `0004`, **+5.6% 1s / +26.0% 4s**)*
 - `prose_sampled`: **40.2 tok/s** (1s) / **114.1 tok/s** (4s agg) *(was 39.2 / 99.6 on `0004`, **+2.6% 1s / +14.6% 4s**)*
 - `code_python`: **42.9 tok/s** (1s) / **142.1 tok/s** (4s agg) *(was 41.3 / 104.4 on `0004`, **+3.9% 1s / +36.1% 4s**)*
@@ -128,6 +167,13 @@ prompt-cache parity).*
 - Shared-`X` 4-row/CTA `SK2` (`nc_lbf11_sk2_smx_bf16_r8/r12/r16`, 62–64 regs, 0B spill): per-`g` `__syncthreads()` stalled DRAM-bound warps and dropped occupancy, regressing `T=8 (+0.95 ms)`, `T=12 (+1.44 ms)`, and `T=16 (+1.70 ms)`.
 - Hoisted FP4 nibble unpacking in `nc_xp_w1_rp8_gt4` (107 regs, 0B spill): halved occupancy and regressed `xp_w1` by `+0.16..+0.33 ms` at `rows=8, 12, 16`.
 - 96-block 48-SM split-DV verify GDP kernel (`nc_gdp_dec_verify`, 56 regs, 0B spill, bit-exact): redundant `conv_head`/`log_x`/`log_k`/`qkvg` reads plus `nc_gdp_onorm` launch regressed real verify `gdp_k` (`rows=4: 0.93 → 1.22 ms`, `rows=8: 1.46 → 1.71 ms`).
+- Round 2 LBF11 target Tensor Core MMA dispatch for `rows <= 16` (`BN=32`, `BN=16` 2-warp/all-8-warp 4×K-split, `BN=8` 128-th, and selective `gd_up`+`head`): although `BN=16` flattened `T=16` (`65.02 → 58.32 ms`), it lost `+1.8..+2.2 ms` on `T=1..4` (`38.55 → 40.51 ms`), added `+1.38 ms/step` to `MTP r=1` `UTF8_64K` (`lmh_mma`: `2.83 vs 1.45 ms`), and trailed pure `SK + L1::no_allocate` in 3-run median A/B tests (MTP `42.7/114.2` and `43.6/107.8` vs `45.5/117.6`). `BN=8` (`69 regs`, `T=4: 41.02`, `T=16: 60.09`), `BN=32` (`T=16: 60.15`), `128-th BN=16` (`T=16: 61.38`), and `__launch_bounds__(256, 5)` were all slower.
+- Round 2 outer-`j` loop restructure in `nc_xp_w1_rp8_gt4` (107 regs): regressed `xp_w1` at `rows=8..16` (`17.36 → 18.21 ms`).
+- Bare `L2::evict_first` (invalid PTX on `sm_121`) and `createpolicy.fractional.L2::evict_first.b64` + `L2::cache_hint`: caused 4–24B register spills and regressed LM-head by `+0.11..+0.28 ms`.
+- Round 3 draft-only `Q8` group-32 32K MTP shortlist head (`TF_NEMOCHONK_MTP_Q8_HEAD`, `0B` spill): because `ascii_32k_len` is `65536` while runtime `draft_vocab` is `32768`, the real `32K LBF11` vs `32K Q8` head gap was only `~0.22 ms/step` (`~0.73` vs `0.51 ms`), while `Q8_HEAD=1` regressed 4-stream MTP on all 4/4 workloads (`119.6 → 112.3 tok/s` on `nvcc 13.0`) and added `+0.50 GiB` VRAM and `+5.0s` load time.
+- Round 3 batched 4-stream DFlash2 attention (`nc_df2_prep_batch_g`, `nc_df2_attend_batch_g`, `nc_df2_attend_merge_batch_g`, `0B` spill, `kv_ptrs`): neutral on 3-run median (`43.0/100.6` vs `42.5/101.0` on `nvcc 13.0`) while adding `+74 MiB` VRAM for expanded `pm`/`pl`/`po`.
+- Round 3 `f.allocate_shared_drafts = true` with `f.drafts = 7` on MTP (without `shared_mtp_cap = 3`): regressed 4-stream MTP (`119.6 → 111.9 tok/s` on `nvcc 13.0`).
+- Round 3 spilling kernel experiments: `RB == 8` `g+1` prefetch in `sk_gemv_impl`/`sk4_gd_impl` (`T=8: 45.94 → 46.32`, `T=12: 55.77 → 56.10`, `MTP body: 0.65 → 0.73 ms`), `nc_w1_rp4_smem_run<RN<=2>` prefetch (72 regs, 24B/48B spill, `xp_w1 r=4: 7.01 → 7.27 ms`), `nc_xp_w1_rp8_gt4` `__launch_bounds__(128, 6)` (172B/232B spill, `xp_w1 r=16: 17.25 → 17.74 ms`), and `nc_gdp_dec` `__launch_bounds__(512, 2)` (48B/72B spill, `gdp_k r=16: 2.24 → 2.40 ms`).
 
 ## What is pinned
 
@@ -181,6 +227,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `TF_NEMOCHONK_GRAPHS` | `1` | CUDA Graph capture across verify widths `r=1..16` (and DFlash2 `encodeBlock`) |
 | `TF_NEMOCHONK_SHORTLIST` | `1` | 32K DFlash2 / 32K MTP UTF-8 shortlist (drafts only) |
 | `TF_NEMOCHONK_MTP` | `1` | Built-in MTP when `DRAFTS=mtp` |
+| `TF_NEMOCHONK_MTP_TREE` | `1` | Adaptive cost-pruned Tree-MTP for lone greedy streams when `DRAFTS=mtp` |
 | `TF_NEMOCHONK_DF2_QUANT` | `q4` | DFlash2 draft-side weight quant (`q4`, `q4h8`, `q8`, or `lbf11`); target verify stays exact |
 | `TF_NEMOCHONK_DF2_SHORTLIST_VOCAB` | `32768` | DFlash2 shortlist vocab size (`2048..65536`) |
 | `TF_NEMOCHONK_DF2_GB10_COSTS` | `1` | GB10-calibrated verify cost curve for DFlash2 |
