@@ -36,45 +36,72 @@ includes:
 Measured with `python3 tools/bench.py` (`--context 131072 --parallel 4 --prompt-cache-gib 16`, `max_tokens=256`,
 `ignore_eos`, 100% lossless bit-exact `LBF11` BF16 + native `MXFP4` + exact `BF16` KV):
 
-| Workload | Plain (`DRAFTS=0`) 1s | `Tree-DFlash2` 1s | **`Tree-MTP` 1s** | Plain 4s agg | `Tree-DFlash2` 4s agg | `Tree-MTP` 4s agg |
+| Workload | Plain (`DRAFTS=0`) 1s\* | `Tree-DFlash2` 1s (`0001`–`0008`) | **`Tree-MTP` 1s (`0001`–`0008`)** | Plain 4s agg\* | `Tree-DFlash2` 4s agg (`0001`–`0008`) | **`Tree-MTP` 4s agg (`0001`–`0008`)** |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `prose_greedy` | 28.9 tok/s | 33.3 tok/s (+15%) | **40.1 tok/s (+39%)** | **92.6 tok/s** | 76.4 tok/s | 86.8 tok/s |
-| `prose_sampled` | 29.3 tok/s | 31.1 tok/s (+6%) | **35.9 tok/s (+23%)** | 84.1 tok/s | 57.3 tok/s | **86.7 tok/s** |
-| `code_python` | 29.4 tok/s | 31.7 tok/s (+8%) | **40.6 tok/s (+38%)** | **103.0 tok/s** | 65.7 tok/s | 91.2 tok/s |
-| `reasoning` | 28.9 tok/s | 42.9 tok/s (+48%) | **48.4 tok/s (+67%)** | 87.8 tok/s | 66.4 tok/s | **123.2 tok/s (+40%)** |
-| Cold prefill (9K) | 1,904 tok/s | **1,973 tok/s** | 1,917 tok/s | — | — | — |
-| VRAM | **57.85 GiB** | 59.48 GiB | 60.01 GiB | — | — | — |
-| Load time | 38.3 s | **18.6 s** | 39.9 s | — | — | — |
-| `tools/check.py` | — | **8/8 PASS** | 7/8 PASS\* | — | — | — |
+| `prose_greedy` | 28.9 tok/s | 41.2 tok/s (+43%) | **45.5 tok/s (+57%)** | 92.6 tok/s | 97.0 tok/s (+5%) | **108.6 tok/s (+17%)** |
+| `prose_sampled` | 29.3 tok/s | **41.5 tok/s (+42%)** | 41.3 tok/s (+41%) | 84.1 tok/s | 95.6 tok/s (+14%) | **103.5 tok/s (+23%)** |
+| `code_python` | 29.4 tok/s | 37.6 tok/s (+28%) | **46.4 tok/s (+58%)** | 103.0 tok/s | 99.8 tok/s (-3%) | **133.6 tok/s (+30%)** |
+| `reasoning` | 28.9 tok/s | 50.8 tok/s (+76%) | **52.8 tok/s (+83%)** | 87.8 tok/s | 109.8 tok/s (+25%) | **129.9 tok/s (+48%)** |
+| **MEAN** | 29.1 tok/s | 42.8 tok/s (+47%) | **46.5 tok/s (+60%)** | 91.9 tok/s | 100.5 tok/s (+9%) | **118.9 tok/s (+29%)** |
+| Cold prefill (9K) | 1,904 tok/s | **2,444 tok/s** (3.69 s) | 2,385 tok/s (3.78 s) | — | — | — |
+| VRAM | **57.85 GiB** | 62.83 GiB (`VISION=1`) | 63.82 GiB (`VISION=1`) | — | — | — |
+| Load time | **38.3 s** | 43.7 s | 44.3 s | — | — | — |
+| `tools/check.py` | — | **8/8 PASS** | **8/8 PASS** | — | — | — |
 
-*\*On `DRAFTS=mtp`, `reasoning` matched for the first 160+ chars before diverging on a tie; `DRAFTS=dflash2` passed
-**8/8** checks strictly (`drafted == draft:false`, `concurrent == solo`, structured tool-call JSON, and warm
-prompt-cache parity).*
+*\*`Plain (DRAFTS=0)` is the unpatched `v1.4.8` baseline (`VISION=0`, single run). `Tree-DFlash2` (3-run median) and
+`Tree-MTP` (5-run median) reflect the current `0001`–`0008` official `nvcc 13.3` image with `VISION=1`. Compared to the
+unpatched `v1.4.8` drafted modes (`Tree-DFlash2`: 1s MEAN `34.8`, 4s MEAN `66.5`; `Tree-MTP`: 1s MEAN `41.3`, 4s MEAN
+`97.0`, `7/8 PASS`), `0001`–`0008` lifts `Tree-DFlash2` by **+23% 1s / +51% 4s** and `Tree-MTP` by **+13% 1s / +23% 4s**
+while passing **`8/8`** checks strictly (`drafted == draft:false`, `concurrent == solo`, structured tool-call JSON, and
+warm prompt-cache parity).*
 
-**DFlash2 GB10 patch A/B matrix ([`patches/0001-gb10-dflash2-perf.patch`](patches/0001-gb10-dflash2-perf.patch), draft-side only, 100% lossless target verify):**
+**DFlash2 GB10 patch progression (`0001`–`0008`, draft-side + lossless target verify):**
 
 | Config (`TF_NEMOCHONK_DF2_*`) | `block_ms` | DFlash2 VRAM | `prose_greedy` (1s / 4s) | `prose_sampled` (1s / 4s) | `code_python` (1s / 4s) | `reasoning` (1s / 4s) | `check.py` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | Baseline (`lbf11`, `65536`, off) | 11.58 ms | 1.63 GiB | 33.3 / 76.4 | 31.1 / 57.3 | 31.7 / 65.7 | 42.9 / 66.4 | **8/8 PASS** |
 | `lbf11`, `32768`, `gb10_costs=1` | 10.37 ms | 1.63 GiB | 32.8 / 83.8 | 31.6 / 60.3 | 30.8 / 86.8 | 42.4 / 74.0 | **8/8 PASS** |
-| `q8`, `32768`, `gb10_costs=1` | 8.49 ms | 1.63 GiB | **34.5** / 82.2 | 34.1 / 67.5 | 31.6 / 94.5 | 45.1 / 74.5 | **8/8 PASS** |
-| `q4`, `32768`, `gb10_costs=1` (v1) | 8.08 ms | 1.13 GiB | 34.0 / **88.9** | **36.4** / **70.8** | 32.2 / 91.4 | **45.8** / 80.1 | **8/8 PASS** |
-| `q4`, `32768`, `qhead` + `copy_first` + `plain_guard` + 0-spill `r8`/`gate_down` (v2, 3-run) | 7.67 ms | 1.13 GiB | 35.1 / 83.2 | 35.5 / 70.0 | 32.7 / **96.1** | 44.3 / 83.9 | **8/8 PASS** |
-| `q4`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs + 0-spill LBF11 (v3, 3-run) | **2.83 ms** | **1.13 GiB** | 37.1 / 85.2 | **37.9** / 78.2 | 35.8 / 81.4 | **48.3** / 87.6 | **8/8 PASS** |
-| `q4`, `32768`, single-pass `r16`/`rp8_gt4` + batched multi-stream DFlash2 + multi-stream & >2K CUDA Graphs + GPU Gumbel sampler (v4, 3-run) | **2.84 ms** | 1.17 GiB | 37.3 / 92.8 | 37.9 / 80.3 | 35.1 / **106.3** | 46.0 / 93.6 | **8/8 PASS** |
-| **`q4`, `32768`, + bit-exact `W2StripeK32` sparse W2 + `SK2`/`split2` `gdp_qkvg` + `lmhead_reg_r8` prefetch (default, `0003`, 3-run)** | **2.84 ms** | **1.17 GiB** | **37.6 / 97.1** | **40.1 / 85.4** | **40.3** / 92.9 | **46.7 / 103.2** | **8/8 PASS** |
-| `q4h8` (`q4` body + `q8` head), `32768`, `BN=32` MMA + CUDA Graphs | 3.07 ms | 1.13 GiB | **38.5** / 85.7 | 36.1 / 77.9 | 35.8 / 81.2 | 48.1 / 81.0 | 7/8 PASS\* |
-| `q8`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs | 4.47 ms | 1.63 GiB | 36.8 / 81.4 | 37.4 / 75.3 | **36.2** / 88.0 | 47.9 / 85.1 | **8/8 PASS** |
+| `q8`, `32768`, `gb10_costs=1` | 8.49 ms | 1.63 GiB | 34.5 / 82.2 | 34.1 / 67.5 | 31.6 / 94.5 | 45.1 / 74.5 | **8/8 PASS** |
+| `q4`, `32768`, `gb10_costs=1` (v1) | 8.08 ms | 1.13 GiB | 34.0 / 88.9 | 36.4 / 70.8 | 32.2 / 91.4 | 45.8 / 80.1 | **8/8 PASS** |
+| `q4`, `32768`, `qhead` + `copy_first` + `plain_guard` + 0-spill `r8`/`gate_down` (v2, 3-run) | 7.67 ms | 1.13 GiB | 35.1 / 83.2 | 35.5 / 70.0 | 32.7 / 96.1 | 44.3 / 83.9 | **8/8 PASS** |
+| `q4`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs + 0-spill LBF11 (v3, 3-run) | 2.83 ms | 1.13 GiB | 37.1 / 85.2 | 37.9 / 78.2 | 35.8 / 81.4 | 48.3 / 87.6 | **8/8 PASS** |
+| `q4`, `32768`, single-pass `r16`/`rp8_gt4` + batched multi-stream DFlash2 + multi-stream & >2K CUDA Graphs + GPU Gumbel sampler (v4, 3-run) | 2.84 ms | 1.17 GiB | 37.3 / 92.8 | 37.9 / 80.3 | 35.1 / 106.3 | 46.0 / 93.6 | **8/8 PASS** |
+| `q4`, `32768`, + bit-exact `W2StripeK32` sparse W2 + `SK2`/`split2` `gdp_qkvg` + `lmhead_reg_r8` prefetch (`0003`, 3-run) | 2.84 ms | 1.17 GiB | 37.6 / 97.1 | 40.1 / 85.4 | 40.3 / 92.9 | 46.7 / 103.2 | **8/8 PASS** |
+| `q4`, `32768`, `LBF11-Lane24` + fused sample + `W2` 16-warp SK + L2 MMA (`0005`, `VISION=1`, 3-run) | 3.08 ms | 1.17 GiB | 43.0 / 100.7 | 41.9 / 92.0 | 37.3 / 109.0 | 50.4 / 99.0 | **8/8 PASS** |
+| `q4`, `32768`, SM12.1 streaming cache hints + `xp_w1` prefetch + batched DF2 graph (`0006`, `VISION=1`, 3-run) | 2.68 ms | 1.17 GiB | 40.9 / 96.0 | 41.7 / 94.4 | 37.8 / 104.1 | 50.4 / 107.4 | **8/8 PASS** |
+| `q4`, `32768`, `RB<=4` SK prefetch + `W2` `rn=8` 0-spill + recalibrated costs (`0007`, `VISION=1`, 3-run) | 2.68 ms | 1.17 GiB | 39.9 / 97.8 | 40.8 / 97.0 | 37.1 / 97.8 | 50.9 / 101.0 | **8/8 PASS** |
+| **`q4`, `32768`, 2-inst `nc_bf16x4` + LM-head `g+1` prefetch + recalibrated costs (current default, `0008`, `VISION=1`, 3-run)** | **2.64 ms** | **1.17 GiB** | **41.2 / 97.0** | **41.5 / 95.6** | **37.6 / 99.8** | **50.8 / 109.8** | **8/8 PASS** |
+| `q4h8` (`q4` body + `q8` head), `32768`, `BN=32` MMA + CUDA Graphs | 3.07 ms | 1.13 GiB | 38.5 / 85.7 | 36.1 / 77.9 | 35.8 / 81.2 | 48.1 / 81.0 | 7/8 PASS\* |
+| `q8`, `32768`, `BN=32` 8×-prefetch Tensor Core MMA + DFlash2 CUDA Graphs | 4.47 ms | 1.63 GiB | 36.8 / 81.4 | 37.4 / 75.3 | 36.2 / 88.0 | 47.9 / 85.1 | **8/8 PASS** |
 | `q4`, `16384`, `gb10_costs=1` | 7.54 ms | 1.13 GiB | 32.4 / 81.4 | 33.4 / 74.1 | 31.0 / 97.5 | 42.0 / 85.0 | 7/8 PASS\* |
 
-**`DRAFTS=mtp` with the full patch stack (`0001`–`0007`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 5-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`):**
+**`DRAFTS=mtp` with the full patch stack (`0001`–`0008`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, 5-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`):**
+- `prose_greedy`: **45.5 tok/s** (1s med, peak 46.1) / **108.6 tok/s** (4s med, peak 124.4)
+- `prose_sampled`: **41.3 tok/s** (1s med, peak 43.3) / **103.5 tok/s** (4s med, peak 111.0)
+- `code_python`: **46.4 tok/s** (1s med, peak 46.5) / **133.6 tok/s** (4s med, peak 142.4)
+- `reasoning`: **52.8 tok/s** (1s med, peak 52.9) / **129.9 tok/s** (4s med, peak 137.8)
+- **MEAN:** **46.5 tok/s** (1s med, **+2.0%** vs `0007` `45.6`) / **118.9 tok/s** (4s med, **+4.4%** vs `0007` `113.9`) · Cold prefill (9,019 tokens): **2,385 tok/s** (`3.78s`; **2,444 tok/s** / `3.69s` on `DFlash2`) · VRAM: `63.82 GiB` (`62.83 GiB` on `DFlash2`)
+
+**`DRAFTS=dflash2` with the full patch stack (`0001`–`0008`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, `block_ms=2.64 ms`, 3-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`):**
+- `prose_greedy`: **41.2 tok/s** (1s med, peak 43.6) / **97.0 tok/s** (4s med, peak 99.5)
+- `prose_sampled`: **41.5 tok/s** (1s med, peak 43.7) / **95.6 tok/s** (4s med, peak 98.2)
+- `code_python`: **37.6 tok/s** (1s med, peak 37.9) / **99.8 tok/s** (4s med, peak 109.0)
+- `reasoning`: **50.8 tok/s** (1s med, peak 51.5) / **109.8 tok/s** (4s med, peak 114.1)
+- **MEAN:** **42.8 tok/s** (1s med, **+1.4%** vs `0007` `42.2`) / **100.5 tok/s** (4s med, **+2.1%** vs `0007` `98.4`)
+
+**What [`patches/0008-sm121-bf16-unpack-lmhead-prefetch-recal.patch`](patches/0008-sm121-bf16-unpack-lmhead-prefetch-recal.patch) landed (0 B extra VRAM, 0-ULP bit-exact, 100% lossless):**
+- **2-inst bit-exact `nc_bf16x4` shift/mask (`nc_common.cuh`):** Replaces `__bfloat1622float2` (3 ALU insts per 2 BF16s: `IMAD.U32` + `PRMT` + `IMAD.U32`) with `__uint_as_float(w.x << 16)` / `__uint_as_float(w.x & 0xFFFF0000u)` (2 insts, 0-ULP bit-exact for all non-NaN BF16) across every kernel in the engine. Cuts `nc_lbf11_sk2_bf16_r16` SASS from `2,304 → 2,184` insts (`PRMT 124 → 0`, `IMAD.U32 257 → 129`, `LOP3.LUT 94 → 220`).
+- **Multi-row LM-head `g+1` streaming prefetch & `0B` spill cleanup (`nc_lbf11_sk.cu`):** Extends software-pipelined `g+1` `sm2`/`bp` streaming prefetch to `nc_lbf11_lmhead_reg_impl` (`RB <= 12`) and `nc_lbf11_lmhead_sample_reg_impl` (`RB <= 16`), adjusts `nc_lbf11_lmhead_sample_reg_r16` `MIN_BLK` from `4 → 3` (**`0B` spill** and **0 warnings** across all kernels in `nc_lbf11_sk.cu`), and removes dead `lane_mask` locals. Cuts `head` at `rows=12` (`6.97 → 6.72 ms`) and `rows=16` (`7.47 → 7.04 ms`), and target verify latency `T=4: 38.58 → 38.27`, `T=8: 45.97 → 45.55`, `T=12: 55.64 → 54.47 ms` (**−1.17 ms**), `T=16: 64.21 → 62.40 ms` (**−1.81 ms**), and `MTP r=1 ASCII_32K = 2.11 ms/step`.
+- **Recalibrated GB10 verify cost tables (`backend_helpers.zig`, `tree_draft.zig`, `dflash2.zig`):** Updates all three verify latency curves to the measured post-`0008` `T=1..16` sweep (linearly interpolating intermediate rows).
+
+**`DRAFTS=mtp` with `0001`–`0007` (previous official Docker image `nvcc 13.3`, `VISION=1`, 5-run median, `8/8 ALL PASSED` on `tools/check.py`):**
 - `prose_greedy`: **43.9 tok/s** (1s med, peak 45.7) / **106.7 tok/s** (4s med, peak 116.8)
 - `prose_sampled`: **41.2 tok/s** (1s med, peak 41.8) / **102.2 tok/s** (4s med, peak 106.8)
 - `code_python`: **45.9 tok/s** (1s med, peak 46.3) / **116.6 tok/s** (4s med, peak 125.0)
 - `reasoning`: **51.2 tok/s** (1s med, peak 52.9) / **130.3 tok/s** (4s med, peak 133.4)
 - **MEAN:** **45.6 tok/s** (1s med, **+2.7%** vs `0006` `44.4`) / **113.9 tok/s** (4s med, vs `0006` `115.2`) · Cold prefill (9,019 tokens): **2,362 tok/s** (`3.82s`; **2,440 tok/s** / `3.70s` on `DFlash2`)
 
-**`DRAFTS=dflash2` with the full patch stack (`0001`–`0007`, official rebuilt Docker image `nvcc 13.3`, `VISION=1`, `block_ms=2.68 ms`, 3-run median for both 1s and 4s, `8/8 ALL PASSED` on `tools/check.py`):**
+**`DRAFTS=dflash2` with `0001`–`0007` (previous official Docker image `nvcc 13.3`, `VISION=1`, `block_ms=2.68 ms`, 3-run median, `8/8 ALL PASSED` on `tools/check.py`):**
 - `prose_greedy`: **39.9 tok/s** (1s med) / **97.8 tok/s** (4s med)
 - `prose_sampled`: **40.8 tok/s** (1s med) / **97.0 tok/s** (4s med)
 - `code_python`: **37.1 tok/s** (1s med) / **97.8 tok/s** (4s med)
@@ -174,6 +201,8 @@ prompt-cache parity).*
 - Round 3 batched 4-stream DFlash2 attention (`nc_df2_prep_batch_g`, `nc_df2_attend_batch_g`, `nc_df2_attend_merge_batch_g`, `0B` spill, `kv_ptrs`): neutral on 3-run median (`43.0/100.6` vs `42.5/101.0` on `nvcc 13.0`) while adding `+74 MiB` VRAM for expanded `pm`/`pl`/`po`.
 - Round 3 `f.allocate_shared_drafts = true` with `f.drafts = 7` on MTP (without `shared_mtp_cap = 3`): regressed 4-stream MTP (`119.6 → 111.9 tok/s` on `nvcc 13.0`).
 - Round 3 spilling kernel experiments: `RB == 8` `g+1` prefetch in `sk_gemv_impl`/`sk4_gd_impl` (`T=8: 45.94 → 46.32`, `T=12: 55.77 → 56.10`, `MTP body: 0.65 → 0.73 ms`), `nc_w1_rp4_smem_run<RN<=2>` prefetch (72 regs, 24B/48B spill, `xp_w1 r=4: 7.01 → 7.27 ms`), `nc_xp_w1_rp8_gt4` `__launch_bounds__(128, 6)` (172B/232B spill, `xp_w1 r=16: 17.25 → 17.74 ms`), and `nc_gdp_dec` `__launch_bounds__(512, 2)` (48B/72B spill, `gdp_k r=16: 2.24 → 2.40 ms`).
+- Round 4 LBF11 & `W2` experiments (tested on host `nvcc 13.0` and reverted): branchless `__funnelshift_r` in `nc_lbf11_lane24_codes` (only removed 4 `BSSY`/`BSYNC` while spilling 4–8B on 9 kernels); zero-escape `if/else` loop split in `nc_lbf11_lane24_dec8_f_from` (spilled 8–20B on `lmhead_reg_r8/r16` and `lmhead_sample_reg_r16`, grew static insts `2,184 → 2,280`); pre-converted coalesced split-half FP32 `X` (`F32X` via `nc_bf16_to_f32_g8` into `lbf11_tmp_a`/`b`, doubled `LDG.E.128` `31 → 62` and added extra launches, regressing `T=12: 54.85 → 58.82 ms` / `T=16: 62.44 → 69.34 ms`); cooperative `NW=8` SMEM-`X` (`SMEMX`, `2×G` barriers and sequential `SK` loop destroyed DRAM MLP, regressing `T=12: 54.85 → 65.28 ms` / `T=16: 62.44 → 73.91 ms`); `SK` `RB=8` & `SK4_GD` `RB=8,16` `g+1` prefetch (spilled `r12/r16` or regressed `T=8`); and `nc_experts_dec.cu` `raw << 16` + 2-way `j0/j1` unroll in `nc_w2_kmaj_run8` (spilled 4B/8B on `nc_xp_w2_rp4` and 20B/24B on `nc_xp_w2_rp8_gt4`, slowed `xp_w2` at `r=4,8,12`).
+- Round 4 Tree-MTP experiments (reverted): unlocking Tree-MTP for sampled lone streams (removing `and is_greedy` in `backend.zig`) failed `tools/check.py` `exact parity (prose): drafted == draft:false`; raising `TreeConfig.max_depth` from `3` to `5` passed `8/8` parity but regressed 1s MEAN (`46.4 → 44.8 tok/s` on `nvcc 13.0`: `code_python 46.5 → 41.3`, `prose_greedy 45.1 → 43.6`, only `+0.5` on `reasoning`).
 
 ## What is pinned
 
